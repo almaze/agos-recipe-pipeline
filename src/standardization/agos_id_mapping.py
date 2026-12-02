@@ -1,88 +1,58 @@
+
 import json
 import pandas as pd
 
-from config import (
-    AGOS_RAW_DIR,
-    HF_PROCESSED_DIR,
-    ORA_PROCESSED_DIR,
-)
+from config import AGOS_RAW_DIR, HF_PROCESSED_DIR
+from src.utils.pipeline_logger import log_pipeline
+
 
 # ==========================================================
-# LOAD A-GOS REFERENCE DATA
+# 1. LOAD A-GOS REFERENCE DATA
 # ==========================================================
-
 
 def load_agos_reference_data():
 
-    cuisines_file = AGOS_RAW_DIR / "cuisines.csv"
     categories_file = AGOS_RAW_DIR / "categories.csv"
 
-    if not cuisines_file.exists():
-        raise FileNotFoundError(f"Cuisines file not found: {cuisines_file}")
-
     if not categories_file.exists():
-        raise FileNotFoundError(f"Categories file not found: {categories_file}")
+        raise FileNotFoundError(
+            f"A-GOS categories file not found: {categories_file}"
+        )
 
-    cuisines = pd.read_csv(cuisines_file)
     categories = pd.read_csv(categories_file)
+    #print(categories[["id", "title"]].to_string(index=False))
 
-    return cuisines, categories
+    if "id" not in categories.columns or "title" not in categories.columns:
+        raise ValueError("A-GOS categories file must contain id and title columns.")
 
-
-# ==========================================================
-# BUILD CUISINE ID MAPPING
-# ==========================================================
-
-
-def build_cuisine_mapping(cuisines):
-
-    mapping = {}
-
-    for _, row in cuisines.iterrows():
-
-        title = str(row["title"]).strip().lower()
-
-        if title in mapping:
-
-            print(f"Warning: Duplicate cuisine name found: {title}")
-
-            continue
-
-        mapping[title] = int(row["id"])
-
-    return mapping
+    return categories
 
 
 # ==========================================================
-# BUILD CATEGORY ID MAPPING
+# 2. EXTRACT CATEGORY TITLE
 # ==========================================================
-
 
 def extract_category_title(value):
-    """
-    Extract a readable category title from the A-GOS
-    multilingual JSON title field.
-    """
 
     try:
-
         title_data = json.loads(value)
 
         if isinstance(title_data, dict):
 
-            # Prefer Ukrainian, then English, then first
-            # available non-empty translation.
+            # Prefer Ukrainian, then English, then first available translation
             title = (
                 title_data.get("ua")
                 or title_data.get("en")
-                or next((value for value in title_data.values() if value), "")
+                or next(
+                    (v for v in title_data.values() if v),
+                    ""
+                )
             )
 
         else:
             title = title_data
 
     except (json.JSONDecodeError, TypeError):
-
         title = value
 
     if pd.isna(title):
@@ -90,6 +60,10 @@ def extract_category_title(value):
 
     return str(title).strip()
 
+
+# ==========================================================
+# 3. BUILD A-GOS CATEGORY ID MAPPING
+# ==========================================================
 
 def build_category_mapping(categories):
 
@@ -105,9 +79,7 @@ def build_category_mapping(categories):
         normalized_title = title.lower()
 
         if normalized_title in mapping:
-
-            print(f"Warning: Duplicate category name found: " f"{normalized_title}")
-
+            print(f"Warning: Duplicate category name: {normalized_title}")
             continue
 
         mapping[normalized_title] = int(row["id"])
@@ -116,54 +88,76 @@ def build_category_mapping(categories):
 
 
 # ==========================================================
-# MAP HUGGING FACE IDS
+# 4. MAP HUGGING FACE CATEGORY IDS
 # ==========================================================
-
 
 def map_hf_ids(df):
 
-    _, categories = load_agos_reference_data()
-
+    categories = load_agos_reference_data()
     category_mapping = build_category_mapping(categories)
-
-    # Source category -> A-GOS category name
-    category_names = {
-        "side-dish": "sides",
-        "main-dish": "main course",
-        "salad": "salads",
-        "soups-stews-and-chili": "soups",
-        "protein": "protein",
-    }
 
     df = df.copy()
 
-    # HF dataset does not provide cuisine information
+    # Exclude categories not available in A-GOS
+    excluded_categories = ["salad", "protein"]
+
+    source_categories = (
+        df["category"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+    )
+
+    excluded_count = source_categories.isin(excluded_categories).sum()
+
+    df = df.loc[
+        ~source_categories.isin(excluded_categories)
+    ].copy()
+
+    print(
+        f"Excluded {excluded_count} Salad and Protein recipes "
+        "because these categories are unavailable in A-GOS."
+    )
+
+    # HF category names -> A-GOS category names
+    category_names = {
+        "side-dish": "sides",
+        "main-dish": "main course",
+        "soups-stews-and-chili": "soups",
+    }
+
+    # HF does not provide cuisine information
     df["cuisine_id"] = pd.Series(
         pd.NA,
         index=df.index,
-        dtype="Int64",
+        dtype="Int64"
     )
 
-    # Normalize the source categories
-    source_categories = df["category"].astype("string").str.strip().str.lower()
+    source_categories = (
+        df["category"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+    )
 
-    # Convert HF category names to A-GOS category names
+    # Map HF categories to A-GOS category names
     agos_category_names = source_categories.map(category_names)
 
-    # Convert A-GOS category names to A-GOS IDs
+    # Map A-GOS category names to IDs
     category_ids = agos_category_names.map(category_mapping)
 
     df["category_id"] = category_ids.astype("Int64")
 
-    # Report categories that could not be mapped
-    unmapped = df.loc[df["category_id"].isna(), "category"].dropna().unique()
+    # Identify any remaining unmapped categories
+    unmapped = df.loc[
+        df["category_id"].isna(),
+        "category"
+    ].dropna().unique()
 
     if len(unmapped) > 0:
-
-        print("\nUnmapped HF categories:")
-
-        for category in unmapped:
-            print(f"  - {category}")
+        raise ValueError(
+            f"Unmapped HF categories: {list(unmapped)}"
+        )
 
     # Place standardized columns beside category
     columns = list(df.columns)
@@ -175,157 +169,95 @@ def map_hf_ids(df):
 
     columns[category_index:category_index] = [
         "category_id",
-        "cuisine_id",
+        "cuisine_id"
     ]
 
     return df[columns]
 
 
-# ==========================================================
-# MAP OPEN RECIPE ARCHIVE IDS
-# ==========================================================
-
-
-def map_ora_ids(df):
-
-    cuisines, _ = load_agos_reference_data()
-
-    cuisine_mapping = build_cuisine_mapping(cuisines)
-
-    # ORA culture -> A-GOS cuisine name
-    culture_names = {
-        "india": "indian",
-        "indian": "indian",
-        "philippines": "filipino",
-        "filipino": "filipino",
-        "turkey": "turkish",
-        "turkish": "turkish",
-        "russian": "russian",
-        "ukraine": "ukrainian",
-        "ukrainian": "ukrainian",
-        "indonesia": "indonesian",
-        "indonesian": "indonesian",
-    }
-
-    df = df.copy()
-
-    source_cultures = df["culture"].astype("string").str.strip().str.lower()
-
-    # Convert source culture to A-GOS cuisine name
-    agos_cuisine_names = source_cultures.map(culture_names)
-
-    # Convert A-GOS cuisine name to A-GOS ID
-    cuisine_ids = agos_cuisine_names.map(cuisine_mapping)
-
-    df["cuisine_id"] = cuisine_ids.astype("Int64")
-
-    # ORA does not have a standardized category field yet
-    df["category_id"] = pd.Series(
-        pd.NA,
-        index=df.index,
-        dtype="Int64",
-    )
-
-    # Report cultures that could not be mapped
-    unmapped = df.loc[df["cuisine_id"].isna(), "culture"].dropna().unique()
-
-    if len(unmapped) > 0:
-
-        print("\nUnmapped ORA cultures:")
-
-        for culture in unmapped:
-            print(f"  - {culture}")
-
-    # Place standardized columns beside culture
-    columns = list(df.columns)
-
-    columns.remove("category_id")
-    columns.remove("cuisine_id")
-
-    culture_index = columns.index("culture") + 1
-
-    columns[culture_index:culture_index] = [
-        "category_id",
-        "cuisine_id",
-    ]
-
-    return df[columns]
 
 
 # ==========================================================
-# STANDARDIZE RECIPE DATASETS
+# 5. STANDARDIZE HUGGING FACE RECIPES
 # ==========================================================
 
+def standardize_hf_recipes():
 
-def standardize_recipe_datasets():
+    input_file = HF_PROCESSED_DIR / "hf_filtered_recipes.csv"
 
-    print("\nStarting recipe standardization...")
+    output_file = HF_PROCESSED_DIR / "hf_standardized_recipes_1.csv"
 
-    # ------------------------------------------------------
-    # HUGGING FACE
-    # ------------------------------------------------------
+    # Validate input
+    if not input_file.exists():
+        raise FileNotFoundError(
+            f"HF input file not found: {input_file}"
+        )
 
-    hf_input = HF_PROCESSED_DIR / "hf_filtered_recipes.csv"
+    hf_df = pd.read_csv(input_file)
 
-    hf_output = HF_PROCESSED_DIR / "hf_standardized_recipes.csv"
+    if hf_df.empty:
+        raise ValueError("HF input dataset is empty.")
 
-    if not hf_input.exists():
+    if "category" not in hf_df.columns:
+        raise ValueError("HF dataset is missing the category column.")
 
-        raise FileNotFoundError(f"HF input file not found: {hf_input}")
+    print("\nStandardizing Hugging Face recipes...")
 
-    hf_df = pd.read_csv(hf_input)
+    # Perform standardization
+    standardized_df = map_hf_ids(hf_df)
 
-    hf_standardized = map_hf_ids(hf_df)
+    # Validate standardized data
+    if standardized_df["category_id"].isna().any():
+        raise ValueError("Missing A-GOS category IDs detected.")
 
-    hf_output.parent.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
+    # Validate that only the intended categories were excluded
+    expected_count = len(hf_df) - (
+        hf_df["category"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+        .isin(["salad", "protein"])
+    ).sum()
 
-    hf_standardized.to_csv(
-        hf_output,
+    if len(standardized_df) != expected_count:
+        raise ValueError(
+            f"Recipe count mismatch. Expected {expected_count}, "
+            f"got {len(standardized_df)}."
+        )
+
+    # Save output
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    standardized_df.to_csv(
+        output_file,
         index=False,
-        encoding="utf-8-sig",
+        encoding="utf-8-sig"
     )
 
-    print(f"\nHF recipes standardized: {len(hf_standardized)}")
-    print(f"Saved to: {hf_output}")
+    # Validate saved output
+    saved_df = pd.read_csv(output_file)
 
-    # ------------------------------------------------------
-    # OPEN RECIPE ARCHIVE
-    # ------------------------------------------------------
+    if len(saved_df) != expected_count:
+        raise RuntimeError("Saved output record count mismatch.")
 
-    ora_input = ORA_PROCESSED_DIR / "ora_filtered_recipes.csv"
+    if saved_df["category_id"].isna().any():
+        raise RuntimeError("Saved output contains missing category IDs.")
 
-    ora_output = ORA_PROCESSED_DIR / "ora_standardized_recipes.csv"
+    print(f"HF recipes standardized: {len(saved_df)}")
+    print(f"Saved to: {output_file}")
 
-    if not ora_input.exists():
-
-        raise FileNotFoundError(f"ORA input file not found: {ora_input}")
-
-    ora_df = pd.read_csv(ora_input)
-
-    ora_standardized = map_ora_ids(ora_df)
-
-    ora_output.parent.mkdir(
-        parents=True,
-        exist_ok=True,
+    # Record decision
+    log_pipeline(
+        "M03 - HF Data Standardisation",
+        "Decision",
+        "Only Sides, Main Course, and Soups were retained. Salad and Protein recipes were excluded because these categories are missing from the A-GOS category list. HF cuisine IDs remain null because HF does not provide cuisine information."
     )
 
-    ora_standardized.to_csv(
-        ora_output,
-        index=False,
-        encoding="utf-8-sig",
+    # Record review
+    log_pipeline(
+        "M03 - HF Data Standardisation",
+        "Review",
+        f"Standardisation successful. {len(saved_df)} recipes validated and saved."
     )
 
-    print(f"\nORA recipes standardized: " f"{len(ora_standardized)}")
-
-    print(f"Saved to: {ora_output}")
-
-    # ------------------------------------------------------
-    # SUMMARY
-    # ------------------------------------------------------
-
-    print("\nRecipe standardization completed!")
-
-    return hf_standardized, ora_standardized
+    return standardized_df

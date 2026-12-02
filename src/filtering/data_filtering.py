@@ -1,25 +1,23 @@
+
 import pandas as pd
-
-from config import (
-    HF_RAW_DIR,
-    ORA_RAW_DIR,
-    HF_PROCESSED_DIR,
-    ORA_PROCESSED_DIR,
-)
-
-# -----------------------------------------
-# FILTER HUGGING FACE RECIPES
-# -----------------------------------------
+from src.utils.pipeline_logger import log_pipeline
+from config import HF_RAW_DIR, HF_PROCESSED_DIR
 
 
 def filter_hf_recipes():
 
     input_file = HF_RAW_DIR / "allrecipes_train.csv"
+    output_file = HF_PROCESSED_DIR / "hf_filtered_recipes.csv"
 
-    output_dir = HF_PROCESSED_DIR
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if not input_file.exists():
+        raise FileNotFoundError(f"HF input file not found: {input_file}")
+
+    HF_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
     df = pd.read_csv(input_file)
+
+    if "category" not in df.columns:
+        raise ValueError("Missing required column: category")
 
     target_categories = [
         "side-dish",
@@ -30,11 +28,23 @@ def filter_hf_recipes():
     ]
 
     filtered_df = df[
-        df["category"].astype("string").str.strip().str.lower().isin(target_categories)
+        df["category"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+        .isin(target_categories)
     ].copy()
 
-    output_file = output_dir / "hf_filtered_recipes.csv"
+    if filtered_df.empty:
+        raise ValueError("HF filtering produced zero records.")
+
     filtered_df.to_csv(output_file, index=False)
+
+    # Validate saved output
+    saved_df = pd.read_csv(output_file)
+
+    if len(saved_df) != len(filtered_df):
+        raise RuntimeError("HF filtering output validation failed.")
 
     print(f"HF recipes before filtering: {len(df)}")
     print(f"HF recipes after filtering: {len(filtered_df)}")
@@ -42,56 +52,8 @@ def filter_hf_recipes():
 
     return filtered_df
 
-
-# -----------------------------------------
-# FILTER OPEN RECIPE ARCHIVE RECIPES
-# -----------------------------------------
-
-
-def filter_ora_recipes():
-
-    input_file = ORA_RAW_DIR / "ora_all_collections.csv"
-
-    output_dir = ORA_PROCESSED_DIR
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    df = pd.read_csv(input_file)
-
-    target_cultures = [
-        "india",
-        "philippines",
-        "turkey",
-        "russian",
-        "ukraine",
-        "indonesia",
-    ]
-
-    filtered_df = df[
-        df["culture"].astype("string").str.strip().str.lower().isin(target_cultures)
-    ].copy()
-
-    output_file = output_dir / "ora_filtered_recipes.csv"
-    filtered_df.to_csv(output_file, index=False)
-
-    print(f"ORA recipes before filtering: {len(df)}")
-    print(f"ORA recipes after filtering: {len(filtered_df)}")
-    print(f"Saved to: {output_file}")
-
-    return filtered_df
-
-
-# -----------------------------------------
-# FILTER ALL RECIPE DATASETS
-# -----------------------------------------
-
-
-def filter_recipe_datasets():
-
-    print("\nStarting recipe filtering...")
-
-    hf_filtered = filter_hf_recipes()
-    ora_filtered = filter_ora_recipes()
-
-    print("\nRecipe filtering completed!")
-
-    return hf_filtered, ora_filtered
+log_pipeline(
+    "M02 - HF Data Filtering",
+    "Decision",
+    "Dataset filtered by given categories: main-dish, side-dish, soups, salads, and proteins."
+)

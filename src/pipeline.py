@@ -7,16 +7,30 @@ from config import (
 )
 
 from src.ingestion.hf_data_load import hf_data_load
-from src.ingestion.ora_data_load import ora_data_load
-from src.ingestion.agos_db_data_load import agos_db_data_load
+#from src.ingestion.ora_data_load import ora_data_load
+#from src.ingestion.agos_db_data_load import agos_db_data_load
 
 from src.processing.title_processing import process_titles
 from src.processing.cuisine_processing import process_cuisines
 
-from src.filtering.data_filtering import filter_recipe_datasets
+from src.filtering.data_filtering import filter_hf_recipes
+from src.standardization.agos_id_mapping import standardize_hf_recipes
+from src.processing.hf_cuisine_candidates import filter_cuisine_candidates
+from src.processing.hf_cuisine_classification import classify_hf_cuisines
+from src.processing.hf_recipe_eligibility import filter_hf_recipe_eligibility
+from src.processing.hf_ingredient_parsing import parse_hf_ingredients
+from src.processing.hf_ingredient_parsing_correction import correct_hf_ingredient_parsing
+from src.processing.hf_ingredient_classification import classify_hf_ingredients
+from src.processing.hf_ingredient_mapping import match_hf_ingredients
+from src.processing.hf_recipe_adaptation import adapt_hf_recipes
+from src.processing.agos_reference_validation import validate_agos_reference_data
+from src.processing.hf_quantity_conversion_audit import audit_hf_quantity_conversion_inputs
+from src.processing.hf_quantity_conversion_input import prepare_hf_quantity_conversion_input
+from src.processing.hf_quantity_conversion import convert_hf_ingredient_quantities
 
-from src.standardization.agos_id_mapping import standardize_recipe_datasets
-from src.standardization.ora_recipe_content import extract_ora_recipe_content
+
+
+
 
 from src.cleaning.column_renaming import rename_recipe_columns
 
@@ -46,13 +60,13 @@ def pipeline():
     # --------------------------------------------------
 
     # Hugging Face
-    hf_data_load("arya123321/recipes", "allrecipes")
+    # hf_data_load("arya123321/recipes", "allrecipes")
 
     # Open Recipe Archive
-    ora_data_load(ORA_REPO_URL)
+    # ora_data_load(ORA_REPO_URL)
 
     # A-GOS database
-    agos_db_data_load()
+    # agos_db_data_load()
 
     # --------------------------------------------------
     # 2. FILTER DATASETS
@@ -60,57 +74,43 @@ def pipeline():
 
     print("\nFiltering recipe datasets...")
 
-    hf_filtered, ora_filtered = filter_recipe_datasets()
+    # hf_filtered = filter_hf_recipes()
 
-    # --------------------------------------------------
-    # 3. STANDARDIZATION
-    # --------------------------------------------------
+    # 3. - Standardize HF recipes
+    # standardize_hf_recipes()
 
-    print("\nStandardizing recipe datasets...")
+    # 4. - Filter by cuisine keywords
+    # filter_cuisine_candidates()
 
-    hf_standardized, ora_standardized = standardize_recipe_datasets()
+    # 5. Classification cuisines and meal-type done by JEV
+    # classify_hf_cuisines()
 
-    # --------------------------------------------------
-    # 4. EXTRACT ORA RECIPE CONTENT
-    # --------------------------------------------------
+    # 6. MF Recipe Eligibility
+    # filter_hf_recipe_eligibility()
 
-    print("\nExtracting ORA ingredients and directions...")
+    # 7 - HF Ingredient Extraction and Parsing
+    # parse_hf_ingredients()
 
-    ora_recipes = extract_ora_recipe_content()
+    # 7.5 - Parsing Completion with Qwen
+    # correct_hf_ingredient_parsing()
 
-    # --------------------------------------------------
-    # 5. RENAME COLUMNS
-    # --------------------------------------------------
+    # 8 - HF Ingredient Classification -is_substitutable and is_omittable
+    # classify_hf_ingredients()
 
-    print("\nRenaming recipe columns...")
+    # 9 - HF Ingredient Mapping with A-GOS Catalogue
+    # match_hf_ingredients()
 
-    rename_recipe_columns()
-
-    # --------------------------------------------------
-    # 6. PROCESS HF RECIPE TITLES
-    # --------------------------------------------------
-
-    print("\nProcessing Hugging Face recipe titles...")
-
-    process_titles(
-        input_path="data/processed/hf/hf_cleaned_recipes.csv",
-        output_path="data/processed/hf/hf_titled_recipes.csv",
-    )
-
-    # --------------------------------------------------
-    # 7. CLASSIFY HF RECIPE CUISINES
-    # --------------------------------------------------
-
-    print("\nClassifying recipe cuisines...")
-
-    process_cuisines(
-        input_path="data/processed/hf/hf_titled_recipes.csv",
-        output_path="data/processed/hf/hf_processed_recipes.csv",
-    )
-
-    print("\nPipeline completed successfully!")
+    # 10 - Adapted ingredients, directions, and exclusions
+    # adapt_hf_recipes()
 
 
+    # validate_agos_reference_data()
+
+    # 11 - Conversion Input Data
+    # prepare_hf_quantity_conversion_input()
+
+    # 12 – Quantity Conversion
+    convert_hf_ingredient_quantities()
 # --------------------------------------------------
 # ENTRY POINT
 # --------------------------------------------------
