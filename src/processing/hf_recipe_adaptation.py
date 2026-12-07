@@ -7,7 +7,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-
+from config import PROJECT_ROOT, HF_PROCESSED_DIR
 import pandas as pd
 from dotenv import load_dotenv
 from openai import OpenAI
@@ -19,17 +19,16 @@ from src.utils.pipeline_logger import log_pipeline
 # CONFIGURATION
 # ============================================================
 
-BASE_DIR = Path(__file__).resolve().parents[2]
-HF_DIR = BASE_DIR / "data" / "processed" / "hf"
+RECIPE_FILE = HF_PROCESSED_DIR / "hf_recipes_5.csv"
+INGREDIENT_FILE = HF_PROCESSED_DIR / "hf_ingredients_7.csv"
 
-RECIPE_FILE = HF_DIR / "hf_recipes_5.csv"
-INGREDIENT_FILE = HF_DIR / "hf_ingredients_7.csv"
+ADAPTATION_LOG_FILE = HF_PROCESSED_DIR / "hf_recipe_adaptation_log_8.csv"
+ADAPTED_RECIPES_FILE = HF_PROCESSED_DIR / "hf_recipes_adapted_8.csv"
+EXCLUSIONS_FILE = HF_PROCESSED_DIR / "hf_recipe_exclusions_8.csv"
 
-ADAPTATION_LOG_FILE = HF_DIR / "hf_recipe_adaptation_log_8.csv"
-ADAPTED_RECIPES_FILE = HF_DIR / "hf_recipes_adapted_8.csv"
-EXCLUSIONS_FILE = HF_DIR / "hf_recipe_exclusions_8.csv"
+CHECKPOINT_FILE = HF_PROCESSED_DIR / "hf_recipe_adaptation_checkpoint_8.csv"
 
-CHECKPOINT_FILE = HF_DIR / "hf_recipe_adaptation_checkpoint_8.csv"
+load_dotenv(PROJECT_ROOT / ".env")
 
 MODEL = "openai/gpt-4.1-mini"
 
@@ -37,8 +36,6 @@ MAX_WORKERS = 2
 MAX_RETRIES = 3
 MAX_TOKENS = 4000
 REQUEST_TIMEOUT = 120
-
-load_dotenv(BASE_DIR / ".env")
 
 
 # ============================================================
@@ -186,6 +183,17 @@ def recipe_signature(recipe, ingredient_rows):
 # ============================================================
 
 def load_inputs():
+
+    if not RECIPE_FILE.exists():
+        raise FileNotFoundError(
+            f"Recipe input not found: {RECIPE_FILE}"
+        )
+
+    if not INGREDIENT_FILE.exists():
+        raise FileNotFoundError(
+            f"Ingredient input not found: {INGREDIENT_FILE}"
+        )
+
     recipes = pd.read_csv(RECIPE_FILE)
     ingredients = pd.read_csv(INGREDIENT_FILE)
 
@@ -1452,7 +1460,7 @@ def adapt_hf_recipes():
             "OPENROUTER_API_KEY was not found in .env."
         )
 
-    HF_DIR.mkdir(parents=True, exist_ok=True)
+    HF_PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
 
     print("\n" + "=" * 55)
     print("M10 HF RECIPE ADAPTATION")

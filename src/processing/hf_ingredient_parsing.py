@@ -148,6 +148,10 @@ def parse_hf_ingredients():
 
     print("\nStarting M07 - HF Ingredient Extraction and Parsing")
 
+    # Check that the input file exists
+    if not INPUT_FILE.exists():
+        raise FileNotFoundError(f"Input file not found: {INPUT_FILE}")
+
     # Load recipes
     df = pd.read_csv(INPUT_FILE)
 

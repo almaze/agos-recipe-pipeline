@@ -332,6 +332,12 @@ def classify_hf_ingredients():
     print(f"\nStarting {MILESTONE}")
 
     # Load ingredient and recipe datasets
+    if not INPUT_FILE.exists():
+        raise FileNotFoundError(f"Ingredient input not found: {INPUT_FILE}")
+
+    if not RECIPE_FILE.exists():
+        raise FileNotFoundError(f"Recipe input not found: {RECIPE_FILE}")
+
     ingredients_df = pd.read_csv(INPUT_FILE).reset_index(drop=True)
     recipes_df = pd.read_csv(RECIPE_FILE)
 

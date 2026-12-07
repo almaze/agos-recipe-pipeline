@@ -8,7 +8,7 @@ from fractions import Fraction
 import pandas as pd
 import requests
 from dotenv import load_dotenv
-
+from config import HF_PROCESSED_DIR
 from src.utils.pipeline_logger import log_pipeline
 
 
@@ -21,8 +21,8 @@ load_dotenv()
 MODEL = "openai/gpt-4.1-mini"
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
 
-INPUT_PATH = Path("data/processed/hf/hf_ingredients_5.csv")
-OUTPUT_PATH = Path("data/processed/hf/hf_ingredients_5.5.csv")
+INPUT_PATH = HF_PROCESSED_DIR / "hf_ingredients_5.csv"
+OUTPUT_PATH = HF_PROCESSED_DIR / "hf_ingredients_5.5.csv"
 
 BATCH_SIZE = 5
 MAX_CONCURRENT_REQUESTS = 2

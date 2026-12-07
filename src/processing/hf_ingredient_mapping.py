@@ -7,43 +7,35 @@ import re
 import time
 import urllib.error
 import urllib.request
-
 import pandas as pd
 from dotenv import load_dotenv
-
 from src.utils.pipeline_logger import log_pipeline
+from config import (
+    PROJECT_ROOT,
+    HF_PROCESSED_DIR,
+    AGOS_RAW_DIR,
+)
 
 
-load_dotenv()
+
+load_dotenv(PROJECT_ROOT / ".env")
 
 
 # ==========================================================
 # PATHS
 # ==========================================================
 
-HF_RECIPES_PATH = Path(
-    "data/processed/hf/hf_recipes_5.csv"
-)
+HF_RECIPES_PATH = HF_PROCESSED_DIR / "hf_recipes_5.csv"
 
-HF_INGREDIENTS_PATH = Path(
-    "data/processed/hf/hf_ingredients_6.csv"
-)
+HF_INGREDIENTS_PATH = HF_PROCESSED_DIR / "hf_ingredients_6.csv"
 
-CATALOGUE_PATH = Path(
-    "data/raw/agos/ingredients.csv"
-)
+CATALOGUE_PATH = AGOS_RAW_DIR / "ingredients.csv"
 
-OUTPUT_PATH = Path(
-    "data/processed/hf/hf_ingredients_7.csv"
-)
+OUTPUT_PATH = HF_PROCESSED_DIR / "hf_ingredients_7.csv"
 
-CHECKPOINT_PATH = Path(
-    "data/processed/hf/hf_mapping_checkpoint_7.csv"
-)
+CHECKPOINT_PATH =  HF_PROCESSED_DIR / "hf_mapping_checkpoint_7.csv"
 
-CANDIDATE_CACHE_PATH = Path(
-    "data/processed/hf/hf_candidate_cache_7.csv"
-)
+CANDIDATE_CACHE_PATH = HF_PROCESSED_DIR / "hf_candidate_cache_7.csv"
 
 
 # ==========================================================
@@ -266,6 +258,16 @@ def load_catalogue():
 
 def load_inputs():
     """Load and validate all M09 input files."""
+
+    if not HF_RECIPES_PATH.exists():
+        raise FileNotFoundError(
+            f"Recipe input not found: {HF_RECIPES_PATH}"
+        )
+
+    if not HF_INGREDIENTS_PATH.exists():
+        raise FileNotFoundError(
+            f"Ingredient input not found: {HF_INGREDIENTS_PATH}"
+        )
 
     recipes = pd.read_csv(HF_RECIPES_PATH)
     ingredients = pd.read_csv(HF_INGREDIENTS_PATH)
