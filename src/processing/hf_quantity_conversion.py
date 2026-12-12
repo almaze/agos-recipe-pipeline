@@ -433,7 +433,7 @@ def convert_hf_ingredient_quantities():
     )
 
     output_file = (
-        HF_PROCESSED_DIR / "hf_ingredient_recipe_9.csv"
+        HF_PROCESSED_DIR / "hf_ingredients_recipes_9.csv"
     )
 
     log_file = (

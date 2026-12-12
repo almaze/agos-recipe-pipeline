@@ -1,6 +1,5 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 import json
 import os
 import time
@@ -9,21 +8,23 @@ import pandas as pd
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from config import PROCESSED_DATA_DIR, PROJECT_ROOT
+from config import HF_PROCESSED_DIR, PROJECT_ROOT
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-MILESTONE = "HF M09"
+MILESTONE = " Title Simplification"
 
-HF_DIR = PROCESSED_DATA_DIR / "hf"
+HF_DIR = HF_PROCESSED_DIR
 
 INPUT_FILE = HF_DIR / "hf_recipes_adapted_8.csv"
-OUTPUT_FILE = HF_DIR / "hf_recipes_adapated_9.csv"
+OUTPUT_FILE = HF_DIR / "hf_recipes_adapted_9.csv"
 
 CHECKPOINT_FILE = HF_DIR / "hf_recipe_title_checkpoint_9.csv"
+
+START_RECIPE_ID = 444
 
 MODEL = "openai/gpt-4.1"
 
@@ -42,7 +43,7 @@ CONTEXT_COLUMNS = [
     "ingredients",
     "adapted_ingredients",
     "ingredient_list",
-    "adapted_directions",
+    "original_steps",
     "steps",
 ]
 
@@ -366,23 +367,27 @@ def save_checkpoint(results):
 # ============================================================
 
 def prepare_output_columns(df):
-
     if "title" not in df.columns:
-        raise ValueError("Input file does not contain a title column.")
+        raise ValueError("Input file must contain a title column.")
 
     if "adapted_directions" not in df.columns:
-        raise ValueError(
-            "Input file does not contain adapted_directions."
-        )
+        raise ValueError("Input file must contain adapted_directions.")
 
-    if "original_title" not in df.columns:
-        df["original_title"] = df["title"].copy()
+    # Preserve original title.
+    df["original_title"] = df["title"]
 
-    df = df.rename(
-        columns={"adapted_directions": "steps"}
-    )
+    # Rename adapted directions for A-GOS.
+    df = df.rename(columns={"adapted_directions": "steps"})
+
+    # Generate new A-GOS recipe IDs.
+    df["id"] = range(444, 444 + len(df))
+
+    # Remove original source recipe IDs.
+    if "recipe_id" in df.columns:
+        df = df.drop(columns=["recipe_id"])
 
     return df
+
 
 # ============================================================
 # MAIN
@@ -410,6 +415,11 @@ def main():
     total_recipes = len(df)
 
     print(f"Input recipes: {total_recipes}")
+    print(f"First new recipe ID: {START_RECIPE_ID}")
+    print(
+        f"Last new recipe ID: "
+        f"{START_RECIPE_ID + total_recipes - 1}"
+    )
 
     checkpoint_results = load_checkpoint()
 
@@ -514,7 +524,7 @@ def main():
         "completion_tokens"
     ].sum()
 
-    # Validate output
+    # Validate output.
     output_df = pd.read_csv(
         OUTPUT_FILE,
         encoding="utf-8-sig",
@@ -522,10 +532,22 @@ def main():
     )
 
     assert len(output_df) == total_recipes
+
+    assert output_df["id"].tolist() == list(
+        range(
+            START_RECIPE_ID,
+            START_RECIPE_ID + total_recipes,
+        )
+    )
+
+    assert "recipe_id" not in output_df.columns
     assert "original_title" in output_df.columns
     assert "title" in output_df.columns
+    assert "directions" in output_df.columns
     assert "steps" in output_df.columns
     assert "adapted_directions" not in output_df.columns
+
+    assert output_df["id"].tolist() == list(range(444, 444 + len(output_df)))
 
     print("\n" + "=" * 60)
     print(f"{MILESTONE} SUMMARY")

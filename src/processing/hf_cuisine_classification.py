@@ -1,7 +1,6 @@
 
 import os
 import time
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import pandas as pd
@@ -16,19 +15,32 @@ from src.utils.pipeline_logger import log_pipeline
 # CONFIGURATION
 # ==========================================================
 
-INPUT_FILE = HF_PROCESSED_DIR / "hf_candidates_cuisines_2.csv"
-OUTPUT_FILE = HF_PROCESSED_DIR / "hf_cuisine_classified_3.csv"
+INPUT_FILE = HF_PROCESSED_DIR / "hf_filtered_recipes.csv"
+
+OUTPUT_FILE = (
+    HF_PROCESSED_DIR / "hf_cuisine_classified_test.csv"
+    if True
+    else HF_PROCESSED_DIR / "hf_cuisine_classified_3.csv"
+)
+
+CHECKPOINT_FILE = (
+    HF_PROCESSED_DIR / "hf_cuisine_classification_test_checkpoint.csv"
+    if True
+    else HF_PROCESSED_DIR / "hf_cuisine_classification_checkpoint.csv"
+)
 
 API_URL = "https://openrouter.ai/api/alpha/decisions"
 MODEL_NAME = "typesafe/jev-1.14"
 
-BATCH_SIZE = 2
+BATCH_SIZE = 5
 MAX_CONCURRENT_REQUESTS = 2
 MAX_RETRIES = 3
 REQUEST_TIMEOUT = 120
 
 TEST_MODE = False
-TEST_RECIPE_LIMIT = 4
+TEST_RECIPE_LIMIT = 20
+
+CLASSIFICATION_VERSION = "HF_CLASSIFICATION_V4"
 
 MILESTONE = "M05 - HF Cuisine and Meal Type Classification"
 
@@ -63,7 +75,7 @@ MEAL_TYPES = [
 # ==========================================================
 
 REQUIRED_COLUMNS = [
-    "url",
+    "source_recipe_id",
     "title",
     "description",
     "ingredients",
@@ -91,6 +103,7 @@ if not OPENROUTER_API_KEY:
 # ==========================================================
 
 def clean_value(value):
+
     if pd.isna(value):
         return ""
 
@@ -98,12 +111,8 @@ def clean_value(value):
 
 
 def build_recipe_context(row):
-    """
-    Preserve the exact six agreed classification fields.
-    """
 
     return {
-        "url": clean_value(row["url"]),
         "title": clean_value(row["title"]),
         "description": clean_value(row["description"]),
         "ingredients": clean_value(row["ingredients"]),
@@ -124,14 +133,13 @@ def build_cuisine_question(recipe_id):
         "instructions": (
             f"Classify the cuisine of the recipe identified as "
             f"'{recipe_id}' in the state. Examine only that recipe's "
-            "title, description, ingredients, directions, category, "
-            "and URL. Consider cultural origin, characteristic "
-            "ingredients, ingredient combinations, and traditional "
-            "preparation techniques. Do not infer cuisine from the "
-            "author's nationality or website. Select exactly one "
-            "option. Use Other for an identifiable cuisine outside "
-            "the six target cuisines. Use Unclear when evidence is "
-            "insufficient."
+            "title, description, ingredients, directions, and category. "
+            "Consider cultural origin, characteristic ingredients, "
+            "ingredient combinations, and traditional preparation "
+            "techniques. Do not infer cuisine from the author's "
+            "nationality or website. Select exactly one option. "
+            "Use Other for an identifiable cuisine outside the six "
+            "target cuisines. Use Unclear when evidence is insufficient."
         ),
 
         "criteria": {
@@ -175,19 +183,13 @@ def build_meal_type_question(recipe_id, meal_type):
 # ==========================================================
 
 def build_batch_payload(batch):
-    """
-    Put multiple recipes into one JEV state.
-
-    Each recipe receives five independent questions:
-    one cuisine question and four meal-type questions.
-    """
 
     recipes_state = {}
     questions = {}
 
     for position, recipe_context in batch:
 
-        recipe_id = f"recipe_{position + 1:03d}"
+        recipe_id = f"recipe_{position + 1:06d}"
 
         recipes_state[recipe_id] = recipe_context
 
@@ -210,7 +212,7 @@ def build_batch_payload(batch):
                 )
             )
 
-    payload = {
+    return {
         "model": MODEL_NAME,
 
         "state": {
@@ -224,8 +226,6 @@ def build_batch_payload(batch):
 
         "questions": questions,
     }
-
-    return payload
 
 
 # ==========================================================
@@ -241,13 +241,15 @@ def query_jev_batch(batch_number, batch):
         "Content-Type": "application/json",
     }
 
+    expected_question_count = len(payload["questions"])
+
     for attempt in range(1, MAX_RETRIES + 1):
 
         try:
 
             print(
-                f"Batch {batch_number}: "
-                f"Sending {len(batch)} recipes to JEV "
+                f"Batch {batch_number}: Sending "
+                f"{len(batch)} recipes to JEV "
                 f"(attempt {attempt}/{MAX_RETRIES})"
             )
 
@@ -269,8 +271,6 @@ def query_jev_batch(batch_number, batch):
                     f"Invalid JEV response: {result}"
                 )
 
-            expected_question_count = len(payload["questions"])
-
             if len(answers) != expected_question_count:
                 raise ValueError(
                     f"Batch {batch_number}: expected "
@@ -280,7 +280,11 @@ def query_jev_batch(batch_number, batch):
 
             return answers
 
-        except (requests.RequestException, ValueError, KeyError) as error:
+        except (
+            requests.RequestException,
+            ValueError,
+            KeyError,
+        ) as error:
 
             print(
                 f"Batch {batch_number} failed: {error}"
@@ -314,15 +318,12 @@ def extract_choice(answer, question_name):
 
 
 def parse_batch_results(batch, answers):
-    """
-    Convert JEV answers into individual recipe results.
-    """
 
     results = []
 
     for position, _ in batch:
 
-        recipe_id = f"recipe_{position + 1:03d}"
+        recipe_id = f"recipe_{position + 1:06d}"
 
         # --------------------------------------------------
         # CUISINE
@@ -335,9 +336,17 @@ def parse_batch_results(batch, answers):
             cuisine_key,
         )
 
-        if cuisine not in CUISINE_ID_MAP:
+        # Match cuisine labels without depending on case.
+        cuisine_lookup = {
+            label.casefold(): label
+            for label in CUISINE_ID_MAP
+        }
+
+        cuisine = cuisine_lookup.get(cuisine.casefold())
+
+        if cuisine is None:
             raise ValueError(
-                f"Invalid cuisine for {recipe_id}: {cuisine}"
+                f"Invalid cuisine for {recipe_id}."
             )
 
         cuisine_id = CUISINE_ID_MAP[cuisine]
@@ -359,21 +368,32 @@ def parse_batch_results(batch, answers):
                 question_key,
             )
 
-            if choice not in ("Yes", "No"):
+            choice = choice.casefold()
+
+            if choice not in ("yes", "no"):
                 raise ValueError(
                     f"Invalid {meal_type} answer for "
                     f"{recipe_id}: {choice}"
                 )
 
-            if choice == "Yes":
+            if choice == "yes":
                 selected_meal_types.append(meal_type)
+
+        # Return "No" when none of the four meal types
+        # receives a Yes decision.
+        meal_type_result = (
+            "; ".join(selected_meal_types)
+            if selected_meal_types
+            else "No"
+        )
 
         results.append({
             "position": position,
             "cuisine": cuisine,
             "cuisine_id": cuisine_id,
-            "meal_type": "; ".join(selected_meal_types),
+            "meal_type": meal_type_result,
             "classification_status": "SUCCESS",
+            "classification_version": CLASSIFICATION_VERSION,
         })
 
     return results
@@ -390,13 +410,93 @@ def process_batch(batch_number, batch):
         batch,
     )
 
-    results = parse_batch_results(
+    return parse_batch_results(
         batch,
         answers,
     )
 
-    return results
 
+# ==========================================================
+# CHECKPOINT MANAGEMENT
+# ==========================================================
+
+CHECKPOINT_COLUMNS = [
+    "position",
+    "source_recipe_id",
+    "cuisine",
+    "cuisine_id",
+    "meal_type",
+    "classification_status",
+    "classification_version",
+]
+
+
+def load_checkpoint():
+
+    if not CHECKPOINT_FILE.exists():
+        return {}
+
+    checkpoint_df = pd.read_csv(CHECKPOINT_FILE)
+
+    required = set(CHECKPOINT_COLUMNS)
+
+    if not required.issubset(checkpoint_df.columns):
+        print("Existing checkpoint has an outdated schema.")
+        return {}
+
+    checkpoint_df = checkpoint_df[
+        checkpoint_df["classification_version"]
+        == CLASSIFICATION_VERSION
+    ]
+
+    checkpoint_df = checkpoint_df[
+        checkpoint_df["classification_status"] == "SUCCESS"
+    ]
+
+    checkpoint = {}
+
+    for _, row in checkpoint_df.iterrows():
+
+        position = int(row["position"])
+
+        checkpoint[position] = {
+            "cuisine": row["cuisine"],
+            "cuisine_id": (
+                int(row["cuisine_id"])
+                if pd.notna(row["cuisine_id"])
+                else None
+            ),
+            "meal_type": row["meal_type"],
+            "classification_status": "SUCCESS",
+            "classification_version": CLASSIFICATION_VERSION,
+        }
+
+    return checkpoint
+
+def save_checkpoint(df):
+
+    checkpoint_df = df[
+        df["classification_status"] == "SUCCESS"
+    ].copy()
+
+    if checkpoint_df.empty:
+        return
+
+    # Add recipe position for checkpoint recovery.
+    checkpoint_df["position"] = checkpoint_df.index
+
+    checkpoint_df = checkpoint_df[CHECKPOINT_COLUMNS]
+
+    CHECKPOINT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    checkpoint_df.to_csv(
+        CHECKPOINT_FILE,
+        index=False,
+        encoding="utf-8-sig",
+    )
 
 # ==========================================================
 # OUTPUT VALIDATION
@@ -417,6 +517,15 @@ def validate_output(df, original_count):
     successful_df = df[
         df["classification_status"] == "SUCCESS"
     ]
+
+    invalid_statuses = set(
+        df["classification_status"].dropna()
+    ) - {"SUCCESS", "FAILED", "PENDING"}
+
+    if invalid_statuses:
+        raise ValueError(
+            f"Invalid classification statuses: {invalid_statuses}"
+        )
 
     # Validate cuisine labels.
     invalid_cuisines = successful_df[
@@ -450,13 +559,22 @@ def validate_output(df, original_count):
     # Validate meal types.
     for value in successful_df["meal_type"].fillna(""):
 
+        value = str(value).strip()
+
+        if value == "No":
+            continue
+
         selected = [
             item.strip()
             for item in value.split(";")
             if item.strip()
         ]
 
-        if not set(selected).issubset(set(MEAL_TYPES)):
+        if (
+            not selected
+            or not set(selected).issubset(set(MEAL_TYPES))
+            or len(selected) != len(set(selected))
+        ):
             raise ValueError(
                 f"Invalid meal type value: {value}"
             )
@@ -470,7 +588,9 @@ def validate_output(df, original_count):
 
 def classify_hf_cuisines():
 
-    print("\nStarting M05 - HF Cuisine and Meal Type Classification")
+    print(
+        "\nStarting M05 - HF Cuisine and Meal Type Classification"
+    )
 
     # ------------------------------------------------------
     # LOAD INPUT
@@ -495,6 +615,8 @@ def classify_hf_cuisines():
     if TEST_MODE:
         df = df.head(TEST_RECIPE_LIMIT).copy()
 
+    df = df.reset_index(drop=True)
+
     total_recipes = len(df)
 
     if total_recipes == 0:
@@ -510,41 +632,63 @@ def classify_hf_cuisines():
     df["cuisine_id"] = pd.NA
     df["meal_type"] = None
     df["classification_status"] = "PENDING"
+    df["classification_version"] = CLASSIFICATION_VERSION
+
+    # ------------------------------------------------------
+    # LOAD CHECKPOINT
+    # ------------------------------------------------------
+
+    checkpoint = load_checkpoint()
+
+    for position, result in checkpoint.items():
+
+        if position >= total_recipes:
+            continue
+
+        df.at[position, "cuisine"] = result["cuisine"]
+        df.at[position, "cuisine_id"] = result["cuisine_id"]
+        df.at[position, "meal_type"] = result["meal_type"]
+        df.at[position, "classification_status"] = "SUCCESS"
+
+    already_classified = len(checkpoint)
+
+    remaining_records = []
+
+    for position in range(total_recipes):
+
+        if df.at[position, "classification_status"] == "SUCCESS":
+            continue
+
+        row = df.iloc[position]
+
+        remaining_records.append((
+            position,
+            build_recipe_context(row),
+        ))
+
+    print(f"Already classified: {already_classified}")
+    print(f"Remaining recipes: {len(remaining_records)}")
+    print(f"Recipes per API request: {BATCH_SIZE}")
+    print(f"Concurrent API requests: {MAX_CONCURRENT_REQUESTS}")
+    print(
+        f"Questions per recipe: 5 "
+        "(1 cuisine + 4 independent Yes/No meal-type decisions)"
+    )
 
     # ------------------------------------------------------
     # CREATE BATCHES
     # ------------------------------------------------------
 
-    records = []
-
-    for position in range(total_recipes):
-
-        row = df.iloc[position]
-
-        records.append((
-            position,
-            build_recipe_context(row),
-        ))
-
     batches = [
-        records[i:i + BATCH_SIZE]
-        for i in range(0, total_recipes, BATCH_SIZE)
+        remaining_records[i:i + BATCH_SIZE]
+        for i in range(0, len(remaining_records), BATCH_SIZE)
     ]
 
     total_batches = len(batches)
 
-    print(f"Batch size: {BATCH_SIZE}")
-    print(f"Total batches: {total_batches}")
-    print(
-        f"Concurrent requests: {MAX_CONCURRENT_REQUESTS}"
-    )
-
     # ------------------------------------------------------
     # CONCURRENT BATCH EXECUTION
     # ------------------------------------------------------
-
-    successful = 0
-    failed = 0
 
     with ThreadPoolExecutor(
         max_workers=MAX_CONCURRENT_REQUESTS
@@ -578,16 +722,12 @@ def classify_hf_cuisines():
                     for column, value in result.items():
                         df.at[position, column] = value
 
-                    successful += 1
-
                 print(
-                    f"Batch {batch_number}/{total_batches} "
-                    f"completed successfully."
+                    f"Completed batch "
+                    f"{batch_number}/{total_batches}"
                 )
 
             except Exception as error:
-
-                failed += len(batch)
 
                 print(
                     f"Batch {batch_number}/{total_batches} "
@@ -596,6 +736,9 @@ def classify_hf_cuisines():
 
                 for position, _ in batch:
                     df.at[position, "classification_status"] = "FAILED"
+
+            # Save completed classifications after each batch.
+            save_checkpoint(df)
 
     # ------------------------------------------------------
     # VALIDATE
@@ -626,17 +769,26 @@ def classify_hf_cuisines():
     # ------------------------------------------------------
 
     successful = len(successful_df)
-    failed = total_recipes - successful
 
-    print("\nM05 CLASSIFICATION SUMMARY")
+    failed = (
+        df["classification_status"] == "FAILED"
+    ).sum()
+
+    pending = (
+        df["classification_status"] == "PENDING"
+    ).sum()
+
+    print("\nCLASSIFICATION SUMMARY")
     print("=" * 45)
 
     print(f"Total recipes: {total_recipes}")
     print(f"Total batches: {total_batches}")
     print(f"Successful: {successful}")
     print(f"Failed: {failed}")
+    print(f"Pending: {pending}")
 
     print("\nCuisine distribution:")
+
     print(
         successful_df["cuisine"]
         .value_counts()
@@ -647,17 +799,23 @@ def classify_hf_cuisines():
 
     for meal_type in MEAL_TYPES:
 
-        count = successful_df["meal_type"].fillna("").apply(
+        count = successful_df["meal_type"].apply(
             lambda value: meal_type in [
                 item.strip()
-                for item in value.split(";")
-                if item.strip()
+                for item in str(value).split(";")
             ]
         ).sum()
 
         print(f"{meal_type}: {count}")
 
+    no_meal_type_count = (
+        successful_df["meal_type"] == "No"
+    ).sum()
+
+    print(f"No meal type: {no_meal_type_count}")
+
     print(f"\nOutput saved to: {OUTPUT_FILE}")
+    print(f"Checkpoint saved to: {CHECKPOINT_FILE}")
 
     # ------------------------------------------------------
     # PIPELINE LOGGING
@@ -669,10 +827,13 @@ def classify_hf_cuisines():
         (
             f"JEV classified recipes using batches of {BATCH_SIZE}, "
             f"with up to {MAX_CONCURRENT_REQUESTS} concurrent requests. "
-            "Each recipe was classified using url, title, description, "
+            "Each recipe was classified using title, description, "
             "ingredients, directions, and category. Cuisine IDs were "
             "assigned using the fixed A-GOS mapping in Python. "
-            "Meal types support multiple selections. No checkpointing."
+            "Four independent Yes/No meal-type decisions were used. "
+            "All valid JEV choices were accepted without probability "
+            "or confidence thresholds. Recipes with no selected meal "
+            "types were assigned meal_type='No'."
         ),
     )
 
@@ -680,15 +841,17 @@ def classify_hf_cuisines():
         MILESTONE,
         "Review",
         (
-            f"Processed {total_recipes} recipes in {total_batches} "
-            f"batches. Successful: {successful}. Failed: {failed}."
+            f"Processed {total_recipes} recipes. "
+            f"Successful: {successful}. "
+            f"Failed: {failed}. "
+            f"Pending: {pending}."
         ),
     )
 
-    if failed:
+    if failed or pending:
         print(
-            "\nWARNING: Failed recipes must be reviewed before "
-            "proceeding to the next milestone."
+            "\nWARNING: Failed or pending recipes must be "
+            "reviewed before proceeding."
         )
 
     return df

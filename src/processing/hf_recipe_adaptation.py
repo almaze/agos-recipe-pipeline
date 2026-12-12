@@ -6,12 +6,12 @@ import random
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
-from config import PROJECT_ROOT, HF_PROCESSED_DIR
+
 import pandas as pd
 from dotenv import load_dotenv
 from openai import OpenAI
 
+from config import PROJECT_ROOT, HF_PROCESSED_DIR
 from src.utils.pipeline_logger import log_pipeline
 
 
@@ -19,7 +19,7 @@ from src.utils.pipeline_logger import log_pipeline
 # CONFIGURATION
 # ============================================================
 
-RECIPE_FILE = HF_PROCESSED_DIR / "hf_recipes_5.csv"
+RECIPE_FILE = HF_PROCESSED_DIR / "hf_recipes_4.csv"
 INGREDIENT_FILE = HF_PROCESSED_DIR / "hf_ingredients_7.csv"
 
 ADAPTATION_LOG_FILE = HF_PROCESSED_DIR / "hf_recipe_adaptation_log_8.csv"
@@ -178,6 +178,77 @@ def recipe_signature(recipe, ingredient_rows):
     ).hexdigest()
 
 
+def get_exclusion_details(ingredient_rows):
+    """
+    Determine recipe exclusion using the following priority:
+
+    1. SKIPPED ingredient -> UNRESOLVED_INGREDIENT
+    2. No Match + is_omittable No -> NO_MATCH_NOT_OMITTABLE
+    """
+
+    skipped = [
+        row for row in ingredient_rows
+        if row["matching_status"] == "SKIPPED"
+    ]
+
+    if skipped:
+        reasons = [
+            (
+                f"{safe_text(row['original_ingredient'])} "
+                "could not be processed during M09 ingredient matching."
+            )
+            for row in skipped
+        ]
+
+        return {
+            "excluded": True,
+            "exclusion_reason_code": "UNRESOLVED_INGREDIENT",
+            "exclusion_reason": " ".join(reasons),
+            "excluded_ingredients": [
+                safe_text(row["original_ingredient"])
+                for row in skipped
+            ],
+            "trigger_rows": skipped,
+        }
+
+    unmatched_non_removable = [
+        row for row in ingredient_rows
+        if (
+            row["matching_status"] == "COMPLETED"
+            and row["match_type"] == "No Match"
+            and row["is_omittable"] == "No"
+        )
+    ]
+
+    if unmatched_non_removable:
+        reasons = [
+            (
+                f"{safe_text(row['original_ingredient'])} "
+                "has no A-GOS catalogue match and cannot be omitted."
+            )
+            for row in unmatched_non_removable
+        ]
+
+        return {
+            "excluded": True,
+            "exclusion_reason_code": "NO_MATCH_NOT_OMITTABLE",
+            "exclusion_reason": " ".join(reasons),
+            "excluded_ingredients": [
+                safe_text(row["original_ingredient"])
+                for row in unmatched_non_removable
+            ],
+            "trigger_rows": unmatched_non_removable,
+        }
+
+    return {
+        "excluded": False,
+        "exclusion_reason_code": None,
+        "exclusion_reason": None,
+        "excluded_ingredients": [],
+        "trigger_rows": [],
+    }
+
+
 # ============================================================
 # INPUT LOADING AND VALIDATION
 # ============================================================
@@ -316,17 +387,30 @@ def load_inputs():
         )
     )
 
-    # M09 must have completed successfully for every ingredient.
-    incomplete = ingredients[
-        ingredients["matching_status"].fillna("").str.upper()
-        != "COMPLETED"
-    ]
+    # Normalize M09 matching status.
+    ingredients["matching_status"] = (
+        ingredients["matching_status"]
+        .fillna("")
+        .astype(str)
+        .str.strip()
+        .str.upper()
+    )
 
-    if not incomplete.empty:
+    valid_statuses = {"COMPLETED", "SKIPPED"}
+
+    invalid_statuses = (
+        set(ingredients["matching_status"].unique())
+        - valid_statuses
+    )
+
+    if invalid_statuses:
         raise ValueError(
-            f"M09 has {len(incomplete)} ingredients that are not "
-            "COMPLETED. M10 cannot proceed."
+            "Unexpected matching_status values: "
+            + ", ".join(sorted(invalid_statuses))
         )
+
+    completed = ingredients["matching_status"] == "COMPLETED"
+    skipped = ingredients["matching_status"] == "SKIPPED"
 
     valid_match_types = {
         "Exact Match",
@@ -335,50 +419,90 @@ def load_inputs():
         "No Match",
     }
 
-    invalid_types = set(
-        ingredients["match_type"].dropna().unique()
-    ) - valid_match_types
+    completed_types = set(
+        ingredients.loc[completed, "match_type"].dropna().unique()
+    )
+
+    invalid_types = completed_types - valid_match_types
 
     if invalid_types:
         raise ValueError(
-            "Unexpected match_type values: "
+            "Unexpected match_type values in completed records: "
             + ", ".join(sorted(invalid_types))
         )
 
-    if ingredients["match_type"].isna().any():
-        raise ValueError("Some ingredients have missing match_type.")
+    if ingredients.loc[completed, "match_type"].isna().any():
+        raise ValueError(
+            "Some completed ingredients have missing match_type."
+        )
 
-    no_match = ingredients["match_type"] == "No Match"
-    matched = ~no_match
-
-    # No Match must not have a catalogue ID or name.
+    # Skipped rows must not have a catalogue mapping.
     if ingredients.loc[
-        no_match, "agos_ingredient_id"
+        skipped, "agos_ingredient_id"
     ].notna().any():
         raise ValueError(
-            "A No Match ingredient unexpectedly has an A-GOS ID."
+            "A skipped ingredient unexpectedly has an A-GOS ID."
         )
 
     if ingredients.loc[
-        no_match, "agos_ingredient_name"
+        skipped, "agos_ingredient_name"
     ].fillna("").str.strip().ne("").any():
         raise ValueError(
-            "A No Match ingredient unexpectedly has an A-GOS name."
+            "A skipped ingredient unexpectedly has an A-GOS name."
         )
 
-    # Every successful match must have an ID and name.
+    if "api_cost" in ingredients.columns:
+        skipped_costs = pd.to_numeric(
+            ingredients.loc[skipped, "api_cost"],
+            errors="coerce",
+        )
+
+        invalid_skipped_costs = (
+            skipped_costs.notna()
+            & (skipped_costs != 0)
+        )
+
+        if invalid_skipped_costs.any():
+            raise ValueError(
+                "Skipped ingredients unexpectedly have non-zero API cost."
+            )
+
+    completed_no_match = (
+        completed
+        & (ingredients["match_type"] == "No Match")
+    )
+
+    completed_matched = (
+        completed
+        & (ingredients["match_type"] != "No Match")
+    )
+
     if ingredients.loc[
-        matched, "agos_ingredient_id"
+        completed_no_match, "agos_ingredient_id"
+    ].notna().any():
+        raise ValueError(
+            "A completed No Match ingredient unexpectedly has an A-GOS ID."
+        )
+
+    if ingredients.loc[
+        completed_no_match, "agos_ingredient_name"
+    ].fillna("").str.strip().ne("").any():
+        raise ValueError(
+            "A completed No Match ingredient unexpectedly has an A-GOS name."
+        )
+
+    if ingredients.loc[
+        completed_matched, "agos_ingredient_id"
     ].isna().any():
         raise ValueError(
-            "A matched ingredient is missing its A-GOS ID."
+            "A completed matched ingredient is missing its A-GOS ID."
         )
 
     if ingredients.loc[
-        matched, "agos_ingredient_name"
+        completed_matched, "agos_ingredient_name"
     ].fillna("").str.strip().eq("").any():
         raise ValueError(
-            "A matched ingredient is missing its A-GOS name."
+            "A completed matched ingredient is missing its A-GOS name."
         )
 
     recipe_ids = set(recipes["recipe_id"])
@@ -402,10 +526,17 @@ def load_inputs():
             )
         )
 
-    # Keep ingredient rows in their original order.
     ingredients = ingredients.sort_values(
         ["recipe_id", "ingredient_index"],
         kind="stable",
+    )
+
+    print("\nM09 INPUT VALIDATION")
+    print(f"Completed ingredients: {int(completed.sum())}")
+    print(f"Skipped ingredients: {int(skipped.sum())}")
+    print(
+        "Recipes containing skipped ingredients: "
+        f"{ingredients.loc[skipped, 'recipe_id'].nunique()}"
     )
 
     return recipes, ingredients
@@ -494,6 +625,7 @@ Required JSON structure:
 
 
 def build_user_prompt(recipe, all_ingredient_rows, required_rows):
+
     complete_ingredients = []
 
     for row in all_ingredient_rows:
@@ -579,6 +711,7 @@ def build_user_prompt(recipe, all_ingredient_rows, required_rows):
 # ============================================================
 
 def parse_model_response(content):
+
     if not isinstance(content, str) or not content.strip():
         raise ValueError("The model returned an empty response.")
 
@@ -596,6 +729,7 @@ def parse_model_response(content):
     def decode_json(value):
         try:
             return json.loads(value)
+
         except json.JSONDecodeError:
             start = value.find("{")
             end = value.rfind("}")
@@ -617,6 +751,7 @@ def parse_model_response(content):
     if isinstance(parsed, str):
         try:
             parsed = decode_json(parsed.strip())
+
         except json.JSONDecodeError as error:
             raise ValueError(
                 "Model returned an invalid JSON string."
@@ -636,6 +771,7 @@ def parse_model_response(content):
 # ============================================================
 
 def validate_response(response, recipe_id, required_rows):
+
     if str(response.get("recipe_id")) != str(recipe_id):
         raise ValueError("Incorrect recipe_id returned.")
 
@@ -658,6 +794,7 @@ def validate_response(response, recipe_id, required_rows):
     received = {}
 
     for item in adaptations:
+
         if not isinstance(item, dict):
             raise ValueError("Invalid adaptation entry.")
 
@@ -691,12 +828,20 @@ def validate_response(response, recipe_id, required_rows):
             )
 
         if action == "SUBSTITUTE":
+
             quantity = item.get("replacement_quantity")
             unit = item.get("replacement_unit")
 
             if quantity is not None:
+
+                if isinstance(quantity, bool):
+                    raise ValueError(
+                        f"Invalid replacement quantity at index {index}."
+                    )
+
                 try:
                     quantity = float(quantity)
+
                 except (TypeError, ValueError):
                     raise ValueError(
                         f"Invalid replacement quantity at index {index}."
@@ -712,6 +857,9 @@ def validate_response(response, recipe_id, required_rows):
                     f"Invalid replacement unit at index {index}."
                 )
 
+            if unit is not None and not unit.strip():
+                unit = None
+
             if quantity is None and unit is not None:
                 raise ValueError(
                     "Replacement unit cannot be provided "
@@ -719,9 +867,7 @@ def validate_response(response, recipe_id, required_rows):
                 )
 
             item["replacement_quantity"] = quantity
-            item["replacement_unit"] = (
-                unit.strip() if unit else None
-            )
+            item["replacement_unit"] = unit
 
         else:
             item["replacement_quantity"] = None
@@ -730,6 +876,7 @@ def validate_response(response, recipe_id, required_rows):
         received[index] = item
 
     if set(received) != set(expected):
+
         missing = sorted(set(expected) - set(received))
 
         raise ValueError(
@@ -761,6 +908,7 @@ def adapt_recipe(
     all_ingredient_rows,
     required_rows,
 ):
+
     prompt = build_user_prompt(
         recipe,
         all_ingredient_rows,
@@ -772,6 +920,7 @@ def adapt_recipe(
     total_cost = 0.0
 
     for attempt in range(1, MAX_RETRIES + 1):
+
         try:
             completion = client.chat.completions.create(
                 model=MODEL,
@@ -842,14 +991,13 @@ def adapt_recipe(
             )
 
             validated["prompt_tokens"] = total_prompt_tokens
-            validated["completion_tokens"] = (
-                total_completion_tokens
-            )
+            validated["completion_tokens"] = total_completion_tokens
             validated["total_cost"] = total_cost
 
             return validated
 
         except Exception as error:
+
             print(
                 f"Attempt {attempt}/{MAX_RETRIES} failed "
                 f"for recipe {recipe['recipe_id']}: "
@@ -880,6 +1028,7 @@ def adapt_recipe(
 # ============================================================
 
 def load_checkpoint():
+
     if not CHECKPOINT_FILE.exists():
         return {}
 
@@ -887,6 +1036,7 @@ def load_checkpoint():
     results = {}
 
     for _, row in checkpoint.iterrows():
+
         recipe_id = str(row["recipe_id"])
 
         try:
@@ -905,9 +1055,15 @@ def load_checkpoint():
                 for key, value in adaptations.items()
             }
 
+            if recipe_id in results:
+                raise ValueError(
+                    "Duplicate recipe ID in checkpoint."
+                )
+
             results[recipe_id] = result
 
         except (ValueError, TypeError, json.JSONDecodeError) as error:
+
             print(
                 f"Invalid checkpoint for {recipe_id}: {error}. "
                 "It will be reprocessed."
@@ -917,9 +1073,11 @@ def load_checkpoint():
 
 
 def save_checkpoint(results):
+
     records = []
 
     for recipe_id, result in results.items():
+
         records.append({
             "recipe_id": str(recipe_id),
             "result_json": json.dumps(
@@ -943,6 +1101,7 @@ def validate_checkpoint_result(
     recipe,
     ingredient_rows,
 ):
+
     expected_signature = recipe_signature(
         recipe,
         ingredient_rows,
@@ -961,19 +1120,32 @@ def validate_checkpoint_result(
     if not isinstance(adaptations, dict):
         raise ValueError("Invalid checkpoint adaptations.")
 
-    if result.get("excluded"):
-        expected_excluded = [
-            int(row["ingredient_index"])
-            for row in ingredient_rows
-            if (
-                row["match_type"] == "No Match"
-                and row["is_omittable"] == "No"
-            )
-        ]
+    exclusion = get_exclusion_details(ingredient_rows)
 
-        if not expected_excluded:
+    # --------------------------------------------------------
+    # EXCLUDED CHECKPOINT
+    # --------------------------------------------------------
+
+    if result.get("excluded"):
+
+        if not exclusion["excluded"]:
             raise ValueError(
                 "Checkpoint excludes a recipe that should be retained."
+            )
+
+        if (
+            result.get("exclusion_reason_code")
+            != exclusion["exclusion_reason_code"]
+        ):
+            raise ValueError(
+                "Checkpoint exclusion reason does not match current input."
+            )
+
+        if result.get("excluded_ingredients") != (
+            exclusion["excluded_ingredients"]
+        ):
+            raise ValueError(
+                "Checkpoint excluded ingredients do not match current input."
             )
 
         if adaptations:
@@ -981,24 +1153,39 @@ def validate_checkpoint_result(
                 "Excluded checkpoint contains adaptations."
             )
 
-        if not result.get("exclusion_reason"):
-            raise ValueError("Missing checkpoint exclusion reason.")
+        if not safe_text(result.get("exclusion_reason")):
+            raise ValueError(
+                "Missing checkpoint exclusion reason."
+            )
+
+        if (
+            result.get("adapted_directions")
+            != safe_text(recipe.get("directions"))
+        ):
+            raise ValueError(
+                "Excluded checkpoint directions do not match original."
+            )
 
         return result
 
-    # A retained recipe cannot contain unmatched non-removable items.
-    for row in ingredient_rows:
-        if (
-            row["match_type"] == "No Match"
-            and row["is_omittable"] == "No"
-        ):
-            raise ValueError(
-                "Checkpoint retains a recipe that should be excluded."
-            )
+    # --------------------------------------------------------
+    # RETAINED CHECKPOINT
+    # --------------------------------------------------------
+
+    if exclusion["excluded"]:
+        raise ValueError(
+            "Checkpoint retains a recipe that should be excluded."
+        )
 
     required = {}
 
     for row in ingredient_rows:
+
+        if row["matching_status"] != "COMPLETED":
+            raise ValueError(
+                "Checkpoint retains a recipe with an unresolved ingredient."
+            )
+
         if row["match_type"] == "Acceptable Substitute":
             required[int(row["ingredient_index"])] = "SUBSTITUTE"
 
@@ -1014,7 +1201,13 @@ def validate_checkpoint_result(
         )
 
     for index, expected_action in required.items():
+
         item = adaptations[index]
+
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Invalid checkpoint adaptation at index {index}."
+            )
 
         if item.get("action") != expected_action:
             raise ValueError(
@@ -1027,21 +1220,51 @@ def validate_checkpoint_result(
             )
 
         if expected_action == "SUBSTITUTE":
-            quantity = item.get("replacement_quantity")
 
-            if quantity is not None and float(quantity) <= 0:
+            quantity = item.get("replacement_quantity")
+            unit = item.get("replacement_unit")
+
+            if quantity is not None:
+
+                if isinstance(quantity, bool):
+                    raise ValueError(
+                        f"Invalid checkpoint quantity at index {index}."
+                    )
+
+                try:
+                    quantity = float(quantity)
+
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"Invalid checkpoint quantity at index {index}."
+                    )
+
+                if quantity <= 0:
+                    raise ValueError(
+                        f"Invalid checkpoint quantity at index {index}."
+                    )
+
+            if unit is not None and not isinstance(unit, str):
                 raise ValueError(
-                    f"Invalid checkpoint quantity at index {index}."
+                    f"Invalid checkpoint unit at index {index}."
+                )
+
+            if quantity is None and unit is not None:
+                raise ValueError(
+                    f"Checkpoint unit has no quantity at index {index}."
                 )
 
     if required:
+
         directions = result.get("adapted_directions")
 
         if not safe_text(directions):
             raise ValueError(
                 "Checkpoint has missing adapted directions."
             )
+
     else:
+
         original = safe_text(recipe.get("directions"))
 
         if result.get("adapted_directions") != original:
@@ -1056,11 +1279,8 @@ def validate_checkpoint_result(
 # RECIPE INCLUSION AND EXCLUSION
 # ============================================================
 
-def process_recipe(
-    recipe,
-    ingredient_rows,
-    client,
-):
+def process_recipe(recipe, ingredient_rows, client):
+
     recipe_id = int(recipe["recipe_id"])
 
     signature = recipe_signature(
@@ -1068,34 +1288,22 @@ def process_recipe(
         ingredient_rows,
     )
 
-    # Inclusion rule:
-    # Any unmatched non-removable ingredient excludes the recipe.
-    unmatched_non_removable = [
-        row for row in ingredient_rows
-        if (
-            row["match_type"] == "No Match"
-            and row["is_omittable"] == "No"
-        )
-    ]
+    exclusion = get_exclusion_details(ingredient_rows)
 
-    if unmatched_non_removable:
-        exclusion_reasons = [
-            (
-                f"{safe_text(row['original_ingredient'])} "
-                "has no A-GOS catalogue match and cannot be omitted."
-            )
-            for row in unmatched_non_removable
-        ]
+    # Excluded recipes never reach the LLM.
+    if exclusion["excluded"]:
 
         return {
             "recipe_id": recipe_id,
             "input_signature": signature,
             "excluded": True,
-            "exclusion_reason": " ".join(exclusion_reasons),
-            "excluded_ingredients": [
-                safe_text(row["original_ingredient"])
-                for row in unmatched_non_removable
-            ],
+            "exclusion_reason_code": (
+                exclusion["exclusion_reason_code"]
+            ),
+            "exclusion_reason": exclusion["exclusion_reason"],
+            "excluded_ingredients": (
+                exclusion["excluded_ingredients"]
+            ),
             "adaptations": {},
             "adapted_directions": safe_text(
                 recipe.get("directions")
@@ -1105,25 +1313,30 @@ def process_recipe(
             "total_cost": 0.0,
         }
 
-    # Only substitutions and removable unmatched ingredients
-    # require LLM editing.
+    # Only substitutions and permitted omissions require LLM editing.
     required = [
         row for row in ingredient_rows
         if (
-            row["match_type"] == "Acceptable Substitute"
-            or (
-                row["match_type"] == "No Match"
-                and row["is_omittable"] == "Yes"
+            row["matching_status"] == "COMPLETED"
+            and (
+                row["match_type"] == "Acceptable Substitute"
+                or (
+                    row["match_type"] == "No Match"
+                    and row["is_omittable"] == "Yes"
+                )
             )
         )
     ]
 
-    # No API call is necessary if nothing needs changing.
+    # Exact Match and Equivalent Name remain unchanged.
+    # No API call when nothing requires adaptation.
     if not required:
+
         return {
             "recipe_id": recipe_id,
             "input_signature": signature,
             "excluded": False,
+            "exclusion_reason_code": None,
             "exclusion_reason": None,
             "excluded_ingredients": [],
             "adaptations": {},
@@ -1148,6 +1361,7 @@ def process_recipe(
     )
 
     result["excluded"] = False
+    result["exclusion_reason_code"] = None
     result["exclusion_reason"] = None
     result["excluded_ingredients"] = []
     result["input_signature"] = signature
@@ -1160,15 +1374,23 @@ def process_recipe(
 # ============================================================
 
 def build_adapted_ingredients(ingredient_rows, result):
+
     adapted = []
     adaptations = result["adaptations"]
 
     for row in ingredient_rows:
+
+        if row["matching_status"] != "COMPLETED":
+            raise ValueError(
+                "A retained recipe contains an unresolved ingredient."
+            )
+
         index = int(row["ingredient_index"])
         match_type = row["match_type"]
 
         # Omit unmatched removable ingredients.
         if match_type == "No Match":
+
             if row["is_omittable"] != "Yes":
                 raise ValueError(
                     "A retained recipe contains an unmatched "
@@ -1179,6 +1401,7 @@ def build_adapted_ingredients(ingredient_rows, result):
 
         # Replace with the approved A-GOS ingredient.
         if match_type == "Acceptable Substitute":
+
             if index not in adaptations:
                 raise ValueError(
                     f"Missing substitution at index {index}."
@@ -1199,10 +1422,19 @@ def build_adapted_ingredients(ingredient_rows, result):
                 )
             )
 
-        # Exact and equivalent matches retain their original lines.
-        else:
+        # Exact and equivalent matches retain original lines.
+        elif match_type in (
+            "Exact Match",
+            "Equivalent Name",
+        ):
+
             adapted.append(
                 safe_text(row["original_ingredient"])
+            )
+
+        else:
+            raise ValueError(
+                f"Unexpected match type: {match_type}"
             )
 
     return adapted
@@ -1213,6 +1445,7 @@ def build_adapted_ingredients(ingredient_rows, result):
 # ============================================================
 
 def generate_outputs(recipes, mapping, results):
+
     adaptation_log = []
     adapted_recipes = []
     exclusions = []
@@ -1231,6 +1464,7 @@ def generate_outputs(recipes, mapping, results):
     }
 
     for recipe_id, ingredient_rows in grouped.items():
+
         if str(recipe_id) not in results:
             raise ValueError(
                 f"Missing completed result for recipe {recipe_id}."
@@ -1245,7 +1479,12 @@ def generate_outputs(recipes, mapping, results):
         # ----------------------------------------------------
 
         if result["excluded"]:
+
             exclusion_record = dict(recipe)
+
+            exclusion_record["exclusion_reason_code"] = (
+                result["exclusion_reason_code"]
+            )
 
             exclusion_record["exclusion_reason"] = (
                 result["exclusion_reason"]
@@ -1259,27 +1498,56 @@ def generate_outputs(recipes, mapping, results):
             exclusions.append(exclusion_record)
 
             for row in ingredient_rows:
+
                 record = dict(row)
 
-                if (
-                    row["match_type"] == "No Match"
+                is_unresolved = (
+                    row["matching_status"] == "SKIPPED"
+                )
+
+                is_non_removable_no_match = (
+                    row["matching_status"] == "COMPLETED"
+                    and row["match_type"] == "No Match"
                     and row["is_omittable"] == "No"
-                ):
+                )
+
+                is_trigger = (
+                    (
+                        result["exclusion_reason_code"]
+                        == "UNRESOLVED_INGREDIENT"
+                        and is_unresolved
+                    )
+                    or (
+                        result["exclusion_reason_code"]
+                        == "NO_MATCH_NOT_OMITTABLE"
+                        and is_non_removable_no_match
+                    )
+                )
+
+                if is_trigger:
+
                     record["action"] = "EXCLUDE_RECIPE"
 
-                    record["adaptation_reason"] = (
-                        "Ingredient has no A-GOS catalogue match "
-                        "and cannot be omitted."
-                    )
+                    if is_unresolved:
+                        record["adaptation_reason"] = (
+                            "Ingredient was skipped during M09 matching "
+                            "and its identity/catalogue mapping is unresolved."
+                        )
+                    else:
+                        record["adaptation_reason"] = (
+                            "Ingredient has no A-GOS catalogue match "
+                            "and cannot be omitted."
+                        )
 
                 else:
+
                     record["action"] = (
                         "NOT_PROCESSED_RECIPE_EXCLUDED"
                     )
 
                     record["adaptation_reason"] = (
-                        "Recipe excluded because another "
-                        "non-removable ingredient has no match."
+                        "Recipe excluded because another ingredient "
+                        "triggered the recipe exclusion rule."
                     )
 
                 record["replacement_ingredient"] = None
@@ -1306,7 +1574,6 @@ def generate_outputs(recipes, mapping, results):
 
         recipe_record = dict(recipe)
 
-        # Original ingredients and directions remain unchanged.
         recipe_record["adapted_ingredients"] = json.dumps(
             adapted_ingredients,
             ensure_ascii=False,
@@ -1328,6 +1595,7 @@ def generate_outputs(recipes, mapping, results):
         # ----------------------------------------------------
 
         for row in ingredient_rows:
+
             record = dict(row)
 
             index = int(row["ingredient_index"])
@@ -1341,14 +1609,16 @@ def generate_outputs(recipes, mapping, results):
                 "Exact Match",
                 "Equivalent Name",
             ):
+
                 record["action"] = "KEEP"
 
                 record["adaptation_reason"] = (
                     "Original ingredient retained based on "
-                    "A-GOS catalogue matching."
+                    "A-GOS catalogue matching. No LLM modification."
                 )
 
             elif match_type == "Acceptable Substitute":
+
                 adaptation = adaptations[index]
 
                 record["action"] = "SUBSTITUTE"
@@ -1373,6 +1643,7 @@ def generate_outputs(recipes, mapping, results):
                 match_type == "No Match"
                 and row["is_omittable"] == "Yes"
             ):
+
                 adaptation = adaptations[index]
 
                 record["action"] = "OMIT"
@@ -1453,6 +1724,7 @@ def generate_outputs(recipes, mapping, results):
 # ============================================================
 
 def adapt_hf_recipes():
+
     api_key = os.getenv("OPENROUTER_API_KEY")
 
     if not api_key:
@@ -1469,8 +1741,10 @@ def adapt_hf_recipes():
     log_pipeline(
         "M10 Recipe Adaptation",
         "Decision",
-        "Apply recipe inclusion/exclusion rules and adapt "
-        "retained recipes using approved M09 ingredient mappings.",
+        "Exclude recipes containing skipped/unresolved ingredients "
+        "or non-omittable No Match ingredients. Adapt only "
+        "Acceptable Substitute and omittable No Match ingredients. "
+        "Preserve Exact Match and Equivalent Name ingredients unchanged.",
     )
 
     recipes, mapping = load_inputs()
@@ -1502,10 +1776,14 @@ def adapt_hf_recipes():
             + ", ".join(map(str, sorted(unexpected_ids)))
         )
 
-    # Validate saved checkpoint results against current input.
+    # --------------------------------------------------------
+    # VALIDATE EXISTING CHECKPOINT
+    # --------------------------------------------------------
+
     invalid_checkpoint_ids = []
 
     for recipe_id in list(results):
+
         try:
             results[recipe_id] = validate_checkpoint_result(
                 recipe_id,
@@ -1515,6 +1793,7 @@ def adapt_hf_recipes():
             )
 
         except (ValueError, TypeError, KeyError) as error:
+
             print(
                 f"Discarding checkpoint for {recipe_id}: {error}"
             )
@@ -1533,6 +1812,7 @@ def adapt_hf_recipes():
     pending = []
 
     for recipe_id, ingredient_rows in grouped.items():
+
         if str(recipe_id) in results:
             continue
 
@@ -1554,7 +1834,12 @@ def adapt_hf_recipes():
     failed_recipe_ids = []
     completed = 0
 
+    # --------------------------------------------------------
+    # PROCESS RECIPES
+    # --------------------------------------------------------
+
     if pending:
+
         with ThreadPoolExecutor(
             max_workers=MAX_WORKERS
         ) as executor:
@@ -1570,6 +1855,7 @@ def adapt_hf_recipes():
             }
 
             for future in as_completed(futures):
+
                 recipe_id = futures[future]
 
                 try:
@@ -1581,7 +1867,6 @@ def adapt_hf_recipes():
                         result.get("total_cost", 0) or 0
                     )
 
-                    # Save after every completed recipe.
                     save_checkpoint(results)
 
                     completed += 1
@@ -1600,6 +1885,7 @@ def adapt_hf_recipes():
                     )
 
                 except Exception as error:
+
                     print(
                         f"\nFAILED: {recipe_id}: "
                         f"{type(error).__name__}: {error}"
@@ -1607,8 +1893,12 @@ def adapt_hf_recipes():
 
                     failed_recipe_ids.append(recipe_id)
 
-    # Do not generate final outputs if any recipe failed.
+    # --------------------------------------------------------
+    # HANDLE FAILURES
+    # --------------------------------------------------------
+
     if failed_recipe_ids:
+
         message = (
             "M10 incomplete. Failed recipe IDs: "
             + ", ".join(
@@ -1637,14 +1927,22 @@ def adapt_hf_recipes():
             + ", ".join(map(str, sorted(missing_results)))
         )
 
-    # Final checkpoint validation.
+    # --------------------------------------------------------
+    # FINAL CHECKPOINT VALIDATION
+    # --------------------------------------------------------
+
     for recipe_id, ingredient_rows in grouped.items():
+
         validate_checkpoint_result(
             recipe_id,
             results[str(recipe_id)],
             recipe_lookup[recipe_id],
             ingredient_rows,
         )
+
+    # --------------------------------------------------------
+    # GENERATE OUTPUTS
+    # --------------------------------------------------------
 
     output_summary = generate_outputs(
         recipes,
@@ -1669,6 +1967,20 @@ def adapt_hf_recipes():
         if item.get("action") == "OMIT"
     )
 
+    unresolved_exclusions = sum(
+        1
+        for result in results.values()
+        if result.get("exclusion_reason_code")
+        == "UNRESOLVED_INGREDIENT"
+    )
+
+    non_removable_exclusions = sum(
+        1
+        for result in results.values()
+        if result.get("exclusion_reason_code")
+        == "NO_MATCH_NOT_OMITTABLE"
+    )
+
     total_tokens = sum(
         int(result.get("prompt_tokens", 0) or 0)
         + int(result.get("completion_tokens", 0) or 0)
@@ -1682,6 +1994,8 @@ def adapt_hf_recipes():
     print(f"Total recipes: {len(recipes)}")
     print(f"Retained recipes: {retained}")
     print(f"Excluded recipes: {excluded}")
+    print(f"  Unresolved ingredients: {unresolved_exclusions}")
+    print(f"  Non-removable No Match: {non_removable_exclusions}")
     print(f"Total ingredient records: {len(mapping)}")
     print(f"Substitutions: {total_substitutions}")
     print(f"Omissions: {total_omissions}")
@@ -1699,6 +2013,8 @@ def adapt_hf_recipes():
         "Decision",
         f"Processed {len(recipes)} recipes. "
         f"Retained {retained}, excluded {excluded}, "
+        f"unresolved exclusions {unresolved_exclusions}, "
+        f"non-removable exclusions {non_removable_exclusions}, "
         f"substitutions {total_substitutions}, "
         f"omissions {total_omissions}.",
     )

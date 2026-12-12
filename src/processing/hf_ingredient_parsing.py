@@ -1,4 +1,3 @@
-
 import re
 import pandas as pd
 
@@ -10,9 +9,9 @@ from src.utils.pipeline_logger import log_pipeline
 # Configuration
 START_RECIPE_ID = 444
 
-INPUT_FILE = HF_PROCESSED_DIR / "hf_recipes_4.csv"
-RECIPE_OUTPUT_FILE = HF_PROCESSED_DIR / "hf_recipes_5.csv"
-INGREDIENT_OUTPUT_FILE = HF_PROCESSED_DIR / "hf_ingredients_5.csv"
+INPUT_FILE = HF_PROCESSED_DIR / "hf_target_cuisines_3.csv"
+RECIPE_OUTPUT_FILE = HF_PROCESSED_DIR / "hf_recipes_4.csv"
+INGREDIENT_OUTPUT_FILE = HF_PROCESSED_DIR / "hf_ingredients_4.csv"
 
 
 def extract_text(value):
@@ -53,7 +52,10 @@ def extract_size(original, ingredient):
 
         return size, ingredient
 
-    weight_pattern = r"\((\d+(?:\.\d+)?\s*(?:pounds?|lbs?|ounces?|oz|kg|g))\)"
+    weight_pattern = (
+        r"\((\d+(?:\.\d+)?\s*"
+        r"(?:pounds?|lbs?|ounces?|oz|kg|g))\)"
+    )
 
     match = re.search(weight_pattern, original, re.IGNORECASE)
 
@@ -111,10 +113,13 @@ def parse_single_ingredient(original_ingredient):
         "preparation": preparation
     }
 
+
 def split_combined_ingredients(ingredients_df):
+
     rows = []
 
     for _, row in ingredients_df.iterrows():
+
         ingredient_name = str(row["ingredient"]).strip()
 
         # Split only the parsed ingredient field on commas or semicolons
@@ -124,15 +129,19 @@ def split_combined_ingredients(ingredients_df):
             if name.strip()
         ]
 
+        # Preserve failed parsing records
+        if not names:
+            rows.append(row.copy())
+            continue
+
         for name in names:
+
             new_row = row.copy()
 
             # Update only the parsed ingredient name
             new_row["ingredient"] = name
 
             # Preserve the complete original source ingredient line
-            # Do not modify original_ingredient
-
             rows.append(new_row)
 
     result = pd.DataFrame(rows)
@@ -144,13 +153,16 @@ def split_combined_ingredients(ingredients_df):
 
     return result
 
+
 def parse_hf_ingredients():
 
     print("\nStarting M07 - HF Ingredient Extraction and Parsing")
 
     # Check that the input file exists
     if not INPUT_FILE.exists():
-        raise FileNotFoundError(f"Input file not found: {INPUT_FILE}")
+        raise FileNotFoundError(
+            f"Input file not found: {INPUT_FILE}"
+        )
 
     # Load recipes
     df = pd.read_csv(INPUT_FILE)
@@ -159,12 +171,18 @@ def parse_hf_ingredients():
 
     for column in required_columns:
         if column not in df.columns:
-            raise ValueError(f"Missing required column: {column}")
+            raise ValueError(
+                f"Missing required column: {column}"
+            )
 
     total_recipes = len(df)
 
-    # Assign recipe IDs only if they do not already exist
+    if total_recipes == 0:
+        raise ValueError("M07 input contains no recipes.")
+
+    # Assign recipe IDs
     if "recipe_id" not in df.columns:
+
         df.insert(
             0,
             "recipe_id",
@@ -173,17 +191,40 @@ def parse_hf_ingredients():
                 START_RECIPE_ID + total_recipes
             )
         )
+
     else:
         df["recipe_id"] = df["recipe_id"].astype("Int64")
 
+    # Validate recipe IDs
     if df["recipe_id"].isna().any():
         raise ValueError("Missing recipe_id values found.")
 
     if df["recipe_id"].duplicated().any():
         raise ValueError("Duplicate recipe_id values found.")
 
+    expected_ids = list(
+        range(
+            START_RECIPE_ID,
+            START_RECIPE_ID + total_recipes
+        )
+    )
+
+    if df["recipe_id"].tolist() != expected_ids:
+        raise ValueError(
+            "Recipe IDs must be sequential, starting from 444."
+        )
+
     # Save recipe records with assigned IDs
-    df.to_csv(RECIPE_OUTPUT_FILE, index=False)
+    RECIPE_OUTPUT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    df.to_csv(
+        RECIPE_OUTPUT_FILE,
+        index=False,
+        encoding="utf-8-sig"
+    )
 
     ingredient_records = []
 
@@ -208,7 +249,8 @@ def parse_hf_ingredients():
         ]
 
         for ingredient_index, original in enumerate(
-            original_ingredients, start=1
+            original_ingredients,
+            start=1
         ):
 
             total_ingredients += 1
@@ -246,24 +288,65 @@ def parse_hf_ingredients():
                 )
 
     # Create output dataframe
-    ingredients_df = pd.DataFrame(ingredient_records)
+    ingredient_columns = [
+        "recipe_id",
+        "ingredient_index",
+        "original_ingredient",
+        "quantity",
+        "unit",
+        "ingredient",
+        "size",
+        "preparation",
+        "parsing_status"
+    ]
+
+    ingredients_df = pd.DataFrame(
+        ingredient_records,
+        columns=ingredient_columns
+    )
 
     # Split combined ingredient names
-    ingredients_df = split_combined_ingredients(ingredients_df)
+    ingredients_df = split_combined_ingredients(
+        ingredients_df
+    )
 
-
-
+    # Validate ingredient records
     if not ingredients_df.empty:
+
         if ingredients_df["recipe_id"].isna().any():
-            raise ValueError("Missing recipe_id in ingredient output.")
+            raise ValueError(
+                "Missing recipe_id in ingredient output."
+            )
 
         if ingredients_df["original_ingredient"].isna().any():
-            raise ValueError("Missing original ingredient text.")
+            raise ValueError(
+                "Missing original ingredient text."
+            )
+
+        invalid_recipe_ids = set(
+            ingredients_df["recipe_id"]
+        ) - set(df["recipe_id"])
+
+        if invalid_recipe_ids:
+            raise ValueError(
+                "Ingredient output contains unknown recipe IDs."
+            )
+
+        # Confirm failed records were preserved
+        output_failed = (
+            ingredients_df["parsing_status"] == "FAILED"
+        ).sum()
+
+        if output_failed != failed_ingredients:
+            raise ValueError(
+                "Failed ingredient records were not preserved."
+            )
 
     # Save ingredient records
     ingredients_df.to_csv(
         INGREDIENT_OUTPUT_FILE,
-        index=False
+        index=False,
+        encoding="utf-8-sig"
     )
 
     successful = total_ingredients - failed_ingredients
@@ -271,6 +354,7 @@ def parse_hf_ingredients():
     print("\nM07 INGREDIENT PARSING SUMMARY")
     print("=" * 45)
     print(f"Total recipes: {total_recipes}")
+    print(f"Recipe ID range: {START_RECIPE_ID}–{START_RECIPE_ID + total_recipes - 1}")
     print(f"Total ingredients: {total_ingredients}")
     print(f"Successfully parsed: {successful}")
     print(f"Failed: {failed_ingredients}")
@@ -305,4 +389,6 @@ def parse_hf_ingredients():
             f"M07 incomplete: {failed_ingredients} ingredients failed parsing."
         )
 
+    print("\nM07 completed successfully.")
 
+    return df, ingredients_df

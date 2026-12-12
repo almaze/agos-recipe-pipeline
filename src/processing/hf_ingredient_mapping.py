@@ -1,3 +1,4 @@
+
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import json
@@ -7,15 +8,17 @@ import re
 import time
 import urllib.error
 import urllib.request
+
 import pandas as pd
 from dotenv import load_dotenv
-from src.utils.pipeline_logger import log_pipeline
+
 from config import (
     PROJECT_ROOT,
     HF_PROCESSED_DIR,
     AGOS_RAW_DIR,
 )
 
+from src.utils.pipeline_logger import log_pipeline
 
 
 load_dotenv(PROJECT_ROOT / ".env")
@@ -25,17 +28,20 @@ load_dotenv(PROJECT_ROOT / ".env")
 # PATHS
 # ==========================================================
 
-HF_RECIPES_PATH = HF_PROCESSED_DIR / "hf_recipes_5.csv"
-
+HF_RECIPES_PATH = HF_PROCESSED_DIR / "hf_recipes_4.csv"
 HF_INGREDIENTS_PATH = HF_PROCESSED_DIR / "hf_ingredients_6.csv"
 
 CATALOGUE_PATH = AGOS_RAW_DIR / "ingredients.csv"
 
 OUTPUT_PATH = HF_PROCESSED_DIR / "hf_ingredients_7.csv"
 
-CHECKPOINT_PATH =  HF_PROCESSED_DIR / "hf_mapping_checkpoint_7.csv"
+CHECKPOINT_PATH = (
+    HF_PROCESSED_DIR / "hf_mapping_checkpoint_7.csv"
+)
 
-CANDIDATE_CACHE_PATH = HF_PROCESSED_DIR / "hf_candidate_cache_7.csv"
+CANDIDATE_CACHE_PATH = (
+    HF_PROCESSED_DIR / "hf_candidate_cache_7.csv"
+)
 
 
 # ==========================================================
@@ -44,20 +50,25 @@ CANDIDATE_CACHE_PATH = HF_PROCESSED_DIR / "hf_candidate_cache_7.csv"
 
 MODEL = "typesafe/jev-1.14"
 
-ENDPOINT = (
-    "https://openrouter.ai/api/alpha/decisions"
-)
+ENDPOINT = "https://openrouter.ai/api/alpha/decisions"
 
 BATCH_SIZE = 200
 MAX_WORKERS = 3
 MAX_RETRIES = 5
 REQUEST_TIMEOUT = 120
 
+WATER_INGREDIENT_ID = 1216
+
 VALID_MATCH_TYPES = {
     "Exact Match",
     "Equivalent Name",
     "Acceptable Substitute",
     "No Match",
+}
+
+VALID_STATUSES = {
+    "COMPLETED",
+    "SKIPPED",
 }
 
 
@@ -148,7 +159,7 @@ def call_jev(payload, api_key):
 
 
 def get_api_cost(result):
-    """Extract API cost when the provider supplies it."""
+    """Extract API cost when supplied by the provider."""
 
     usage = result.get("usage", {}) or {}
 
@@ -179,7 +190,7 @@ def normalize_ingredient_name(value):
 # ==========================================================
 
 def extract_catalogue_name(value):
-    """Extract the English name from the catalogue title JSON."""
+    """Extract the English name from catalogue title JSON."""
 
     if isinstance(value, dict):
         return value.get("en")
@@ -198,6 +209,11 @@ def extract_catalogue_name(value):
 
 def load_catalogue():
     """Load and prepare the A-GOS ingredient catalogue."""
+
+    if not CATALOGUE_PATH.exists():
+        raise FileNotFoundError(
+            f"Catalogue not found: {CATALOGUE_PATH}"
+        )
 
     catalogue = pd.read_csv(CATALOGUE_PATH)
 
@@ -224,20 +240,69 @@ def load_catalogue():
     catalogue["id"] = catalogue["id"].astype(int)
 
     catalogue["normalized_name"] = (
-        catalogue["name"].apply(normalize_ingredient_name)
+        catalogue["name"].apply(
+            normalize_ingredient_name
+        )
     )
 
     catalogue = catalogue[
         catalogue["normalized_name"] != ""
     ].copy()
 
-    # Keep one canonical entry for duplicate normalized names.
-    # The lowest catalogue ID is selected.
+    # Deduplicate normalized names, retaining the lowest ID.
     catalogue = catalogue.sort_values("id")
 
     catalogue = catalogue.drop_duplicates(
         subset=["normalized_name"],
         keep="first",
+    )
+
+    # Explicitly retain the agreed water catalogue record.
+    # This prevents an older duplicate water record from
+    # replacing ID 1216 during deduplication.
+    raw_catalogue = pd.read_csv(CATALOGUE_PATH)
+
+    raw_catalogue["id"] = pd.to_numeric(
+        raw_catalogue["id"],
+        errors="coerce",
+    )
+
+    water_row = raw_catalogue[
+        raw_catalogue["id"] == WATER_INGREDIENT_ID
+    ]
+
+    if water_row.empty:
+        raise ValueError(
+            f"Water catalogue ID {WATER_INGREDIENT_ID} "
+            "was not found."
+        )
+
+    water_name = extract_catalogue_name(
+        water_row.iloc[0]["title"]
+    )
+
+    if not water_name or "water" not in water_name.casefold():
+        raise ValueError(
+            f"Catalogue ID {WATER_INGREDIENT_ID} "
+            "does not contain a valid water ingredient."
+        )
+
+    # Replace any duplicate normalized water entry with ID 1216.
+    water_normalized = normalize_ingredient_name(water_name)
+
+    catalogue = catalogue[
+        catalogue["normalized_name"] != water_normalized
+    ]
+
+    water_record = pd.DataFrame([{
+        "id": WATER_INGREDIENT_ID,
+        "name": water_name,
+        "normalized_name": water_normalized,
+    }])
+
+    catalogue = pd.concat(
+        [catalogue, water_record],
+        ignore_index=True,
     )
 
     catalogue = catalogue[
@@ -246,7 +311,7 @@ def load_catalogue():
 
     if catalogue.empty:
         raise ValueError(
-            "No valid ingredient records found in A-GOS catalogue."
+            "No valid ingredient records found in catalogue."
         )
 
     return catalogue
@@ -259,15 +324,14 @@ def load_catalogue():
 def load_inputs():
     """Load and validate all M09 input files."""
 
-    if not HF_RECIPES_PATH.exists():
-        raise FileNotFoundError(
-            f"Recipe input not found: {HF_RECIPES_PATH}"
-        )
-
-    if not HF_INGREDIENTS_PATH.exists():
-        raise FileNotFoundError(
-            f"Ingredient input not found: {HF_INGREDIENTS_PATH}"
-        )
+    for path in [
+        HF_RECIPES_PATH,
+        HF_INGREDIENTS_PATH,
+    ]:
+        if not path.exists():
+            raise FileNotFoundError(
+                f"Input file not found: {path}"
+            )
 
     recipes = pd.read_csv(HF_RECIPES_PATH)
     ingredients = pd.read_csv(HF_INGREDIENTS_PATH)
@@ -295,28 +359,17 @@ def load_inputs():
             "Ingredient input is missing required columns."
         )
 
-    # Use string IDs for reliable joining.
-    recipes["recipe_id"] = (
-        recipes["recipe_id"].astype(str)
-    )
-
-    ingredients["recipe_id"] = (
-        ingredients["recipe_id"].astype(str)
-    )
+    recipes["recipe_id"] = recipes["recipe_id"].astype(str)
+    ingredients["recipe_id"] = ingredients["recipe_id"].astype(str)
 
     if recipes["recipe_id"].duplicated().any():
         raise ValueError(
-            "Duplicate recipe_id values found in recipe input."
+            "Duplicate recipe_id values found."
         )
 
-    if ingredients["ingredient"].isna().any():
-        raise ValueError(
-            "Some ingredient records have missing parsed names."
-        )
-
-    if ingredients["recipe_id"].isin(
+    if not ingredients["recipe_id"].isin(
         recipes["recipe_id"]
-    ).all() is False:
+    ).all():
         raise ValueError(
             "Some ingredient records have no matching recipe."
         )
@@ -324,6 +377,8 @@ def load_inputs():
     catalogue = load_catalogue()
 
     ingredients = ingredients.reset_index(drop=True)
+
+    # Stable row identity for checkpoint recovery.
     ingredients["_source_row"] = ingredients.index
 
     return recipes, ingredients, catalogue
@@ -334,34 +389,30 @@ def load_inputs():
 # ==========================================================
 
 def get_water_mapping(ingredient, catalogue):
-    """
-    Project-specific rule:
-    recipe ingredient 'water' maps to A-GOS Mineral Water ID 1204.
-    """
+    """Map the exact parsed ingredient 'water' to ID 1216."""
 
     if normalize_ingredient_name(ingredient) != "water":
         return None
 
     water = catalogue[
-        catalogue["id"] == 1204
+        catalogue["id"] == WATER_INGREDIENT_ID
     ]
 
     if water.empty:
         raise ValueError(
-            "Water edge-case mapping failed: "
-            "A-GOS ingredient ID 1204 was not found."
+            f"Water mapping failed: ID {WATER_INGREDIENT_ID} "
+            "was not found."
         )
 
     water_name = str(water.iloc[0]["name"])
 
     if "water" not in water_name.casefold():
         raise ValueError(
-            "Water edge-case validation failed. "
-            f"Catalogue ID 1204 contains '{water_name}'."
+            f"Invalid water catalogue entry: {water_name}"
         )
 
     return {
-        "agos_ingredient_id": 1204,
+        "agos_ingredient_id": WATER_INGREDIENT_ID,
         "agos_ingredient_name": water_name,
         "match_type": "Equivalent Name",
         "matching_status": "COMPLETED",
@@ -376,9 +427,7 @@ def get_water_mapping(ingredient, catalogue):
 def build_recipe_context(recipe, recipe_ingredients):
     """Build recipe context without classification metadata."""
 
-    directions = recipe.get(
-        "directions",
-    )
+    directions = recipe.get("directions", "")
 
     if pd.isna(directions):
         directions = ""
@@ -387,13 +436,19 @@ def build_recipe_context(recipe, recipe_ingredients):
 
     for _, row in recipe_ingredients.iterrows():
 
+        parsed_ingredient = row["ingredient"]
+
+        if pd.isna(parsed_ingredient):
+            parsed_ingredient = ""
+
+        original_ingredient = row["original_ingredient"]
+
+        if pd.isna(original_ingredient):
+            original_ingredient = ""
+
         ingredient_list.append({
-            "original_ingredient": str(
-                row["original_ingredient"]
-            ),
-            "parsed_ingredient": str(
-                row["ingredient"]
-            ),
+            "original_ingredient": str(original_ingredient),
+            "parsed_ingredient": str(parsed_ingredient),
         })
 
     return {
@@ -401,6 +456,31 @@ def build_recipe_context(recipe, recipe_ingredients):
         "recipe_directions": str(directions),
         "recipe_ingredients": ingredient_list,
     }
+
+
+def build_all_recipe_contexts(recipes, ingredients):
+    """Build recipe context once per recipe."""
+
+    recipe_lookup = {
+        row["recipe_id"]: row
+        for _, row in recipes.iterrows()
+    }
+
+    contexts = {}
+
+    for recipe_id, group in ingredients.groupby(
+        "recipe_id",
+        sort=False,
+    ):
+
+        recipe = recipe_lookup[recipe_id]
+
+        contexts[recipe_id] = build_recipe_context(
+            recipe,
+            group,
+        )
+
+    return contexts
 
 
 # ==========================================================
@@ -461,7 +541,7 @@ def select_candidate(
 
         if selected_id not in valid_ids:
             raise ValueError(
-                f"JEV selected an invalid catalogue ID: {selected_id}"
+                f"JEV selected invalid catalogue ID: {selected_id}"
             )
 
     return {
@@ -480,12 +560,7 @@ def search_catalogue(
     api_key,
     instructions,
 ):
-    """
-    Search the catalogue in batches.
-
-    Each batch returns one candidate. JEV then compares
-    the batch winners to identify the final candidate.
-    """
+    """Search the catalogue in batches and compare winners."""
 
     batch_winners = []
     total_cost = 0.0
@@ -622,12 +697,26 @@ def load_candidate_cache():
 
     cache_df = pd.read_csv(CANDIDATE_CACHE_PATH)
 
+    required_columns = {
+        "normalized_ingredient",
+        "candidate_id",
+        "candidate_name",
+        "discovery_cost",
+    }
+
+    if not required_columns.issubset(cache_df.columns):
+        raise ValueError(
+            "Candidate cache has an unexpected column structure."
+        )
+
     cache = {}
 
     for _, row in cache_df.iterrows():
 
+        name = str(row["normalized_ingredient"])
+
         candidate_id = pd.to_numeric(
-            row.get("candidate_id"),
+            row["candidate_id"],
             errors="coerce",
         )
 
@@ -636,13 +725,20 @@ def load_candidate_cache():
         else:
             candidate = {
                 "id": int(candidate_id),
-                "name": row["candidate_name"],
+                "name": str(row["candidate_name"]),
             }
 
-        cache[row["normalized_ingredient"]] = {
+        discovery_cost = pd.to_numeric(
+            row["discovery_cost"],
+            errors="coerce",
+        )
+
+        cache[name] = {
             "candidate": candidate,
-            "discovery_cost": float(
-                row.get("discovery_cost", 0) or 0
+            "discovery_cost": (
+                float(discovery_cost)
+                if pd.notna(discovery_cost)
+                else 0.0
             ),
         }
 
@@ -669,9 +765,16 @@ def save_candidate_cache(cache):
             "discovery_cost": result["discovery_cost"],
         })
 
+    temporary_path = CANDIDATE_CACHE_PATH.with_suffix(".tmp")
+
     pd.DataFrame(records).to_csv(
-        CANDIDATE_CACHE_PATH,
+        temporary_path,
         index=False,
+    )
+
+    os.replace(
+        temporary_path,
+        CANDIDATE_CACHE_PATH,
     )
 
 
@@ -698,7 +801,7 @@ def build_candidate_cache(
 
     print("\nPHASE A: CANDIDATE DISCOVERY")
     print("Unique ingredients:", len(unique_names))
-    print("Cached discoveries:", len(cache))
+    print("Cached discoveries:", len(unique_names) - len(missing))
     print("New discoveries:", len(missing))
 
     completed = 0
@@ -720,6 +823,8 @@ def build_candidate_cache(
         for future in as_completed(futures):
 
             name = futures[future]
+
+            # API and processing errors must propagate.
             result = future.result()
 
             cache[name] = result
@@ -799,7 +904,7 @@ def classify_candidate(
 
     if match_type not in VALID_MATCH_TYPES:
         raise ValueError(
-            f"Unexpected JEV match classification: {match_type}"
+            f"Unexpected JEV classification: {match_type}"
         )
 
     return {
@@ -863,7 +968,7 @@ def match_one_ingredient(
 ):
     """Match one ingredient using the two-phase process."""
 
-    # Project-specific deterministic water mapping.
+    # Deterministic water mapping.
     water_result = get_water_mapping(
         target["ingredient"],
         catalogue,
@@ -910,8 +1015,8 @@ def match_one_ingredient(
                 "api_cost": total_cost,
             }
 
-    # No candidate, or the candidate was classified No Match.
-    # Search for a contextual substitute.
+    # No candidate, or candidate classified No Match:
+    # search for a contextual substitute.
     substitute_result = find_contextual_substitute(
         context,
         target,
@@ -964,11 +1069,28 @@ def match_one_ingredient(
 
 
 # ==========================================================
+# MISSING PARSED INGREDIENTS
+# ==========================================================
+
+def make_skipped_record(source_row):
+    """Create a skipped record for a missing parsed ingredient."""
+
+    return {
+        "_source_row": source_row,
+        "agos_ingredient_id": None,
+        "agos_ingredient_name": None,
+        "match_type": "Exact Match",
+        "matching_status": "SKIPPED",
+        "api_cost": 0.0,
+    }
+
+
+# ==========================================================
 # MAPPING CHECKPOINT
 # ==========================================================
 
-def load_mapping_checkpoint():
-    """Load completed ingredient mappings."""
+def load_mapping_checkpoint(total_rows):
+    """Recover completed and skipped ingredient mappings."""
 
     if not CHECKPOINT_PATH.exists():
         return [], set()
@@ -978,30 +1100,84 @@ def load_mapping_checkpoint():
     if checkpoint.empty:
         return [], set()
 
-    completed = checkpoint[
-        checkpoint["matching_status"] == "COMPLETED"
+    required_columns = {
+        "_source_row",
+        "agos_ingredient_id",
+        "agos_ingredient_name",
+        "match_type",
+        "matching_status",
+        "api_cost",
+    }
+
+    if not required_columns.issubset(checkpoint.columns):
+        raise ValueError(
+            "Mapping checkpoint has an unexpected column structure."
+        )
+
+    checkpoint["_source_row"] = pd.to_numeric(
+        checkpoint["_source_row"],
+        errors="coerce",
+    )
+
+    checkpoint = checkpoint.dropna(
+        subset=["_source_row"]
+    ).copy()
+
+    checkpoint["_source_row"] = (
+        checkpoint["_source_row"].astype(int)
+    )
+
+    checkpoint = checkpoint[
+        checkpoint["_source_row"].between(
+            0,
+            total_rows - 1,
+        )
     ]
 
-    results = completed.to_dict("records")
+    checkpoint = checkpoint[
+        checkpoint["matching_status"].isin(VALID_STATUSES)
+    ]
+
+    # Retain the latest record for each source row.
+    checkpoint = checkpoint.drop_duplicates(
+        subset=["_source_row"],
+        keep="last",
+    )
+
+    results = checkpoint.to_dict("records")
 
     completed_rows = set(
-        completed["_source_row"].astype(int)
+        checkpoint["_source_row"].astype(int)
     )
 
     print(
-        "Completed records recovered from checkpoint:",
+        "Terminal records recovered from checkpoint:",
         len(completed_rows),
+    )
+
+    print(
+        "Remaining records:",
+        total_rows - len(completed_rows),
     )
 
     return results, completed_rows
 
 
 def save_mapping_checkpoint(results):
-    """Save completed mappings."""
+    """Save mapping results using an atomic file replacement."""
 
-    pd.DataFrame(results).to_csv(
-        CHECKPOINT_PATH,
+    checkpoint = pd.DataFrame(results)
+
+    temporary_path = CHECKPOINT_PATH.with_suffix(".tmp")
+
+    checkpoint.to_csv(
+        temporary_path,
         index=False,
+    )
+
+    os.replace(
+        temporary_path,
+        CHECKPOINT_PATH,
     )
 
 
@@ -1030,19 +1206,22 @@ def match_hf_ingredients():
         "M09 Ingredient Catalogue Matching",
         "Decision",
         (
-            "Matching HF ingredients against the complete A-GOS "
-            "catalogue using exact/equivalent candidate discovery "
-            "followed by recipe-contextual classification and "
-            "substitute validation. Original ingredient records "
-            "and recipe directions remain unchanged."
+            "Matching HF ingredients against the A-GOS catalogue "
+            "using exact/equivalent candidate discovery followed "
+            "by recipe-contextual classification and substitute "
+            "validation. Original ingredient records and recipe "
+            "directions remain unchanged."
         ),
     )
 
-    # Recipe lookup.
-    recipe_lookup = {
-        row["recipe_id"]: row
-        for _, row in recipes.iterrows()
-    }
+    # ------------------------------------------------------
+    # RECIPE CONTEXT
+    # ------------------------------------------------------
+
+    recipe_contexts = build_all_recipe_contexts(
+        recipes,
+        ingredients,
+    )
 
     # ------------------------------------------------------
     # PHASE A
@@ -1065,8 +1244,59 @@ def match_hf_ingredients():
 
     print("\nPHASE B: RECIPE-CONTEXTUAL MATCHING")
 
-    results, completed_rows = load_mapping_checkpoint()
+    results, completed_rows = load_mapping_checkpoint(
+        len(ingredients)
+    )
 
+    # Missing parsed ingredient records are preserved and skipped.
+    missing_mask = (
+        ingredients["ingredient"].isna()
+        | (
+            ingredients["ingredient"].astype(str).str.strip()
+            == ""
+        )
+    )
+
+    skipped_records = []
+
+    for _, row in ingredients[missing_mask].iterrows():
+
+        source_row = int(row["_source_row"])
+
+        if source_row in completed_rows:
+            continue
+
+        skipped_records.append(
+            make_skipped_record(source_row)
+        )
+
+        results.append(
+            skipped_records[-1]
+        )
+
+        completed_rows.add(source_row)
+
+        print(
+            f"[SKIPPED] Recipe {row['recipe_id']} | "
+            f"{row['original_ingredient']} | "
+            "Missing parsed ingredient"
+        )
+
+    if skipped_records:
+        save_mapping_checkpoint(results)
+
+        log_pipeline(
+            "M09 Ingredient Catalogue Matching",
+            "Review",
+            (
+                f"Skipped {len(skipped_records)} HF ingredient "
+                "records because their parsed ingredient was "
+                "missing. Original ingredient records were "
+                "preserved. No JEV calls were made for these rows."
+            ),
+        )
+
+    # Prepare remaining valid records.
     pending_tasks = []
 
     for _, target_row in ingredients.iterrows():
@@ -1078,21 +1308,7 @@ def match_hf_ingredients():
 
         recipe_id = target_row["recipe_id"]
 
-        if recipe_id not in recipe_lookup:
-            raise ValueError(
-                f"Recipe ID {recipe_id} was not found."
-            )
-
-        recipe = recipe_lookup[recipe_id]
-
-        recipe_ingredients = ingredients[
-            ingredients["recipe_id"] == recipe_id
-        ]
-
-        context = build_recipe_context(
-            recipe,
-            recipe_ingredients,
-        )
+        context = recipe_contexts[recipe_id]
 
         pending_tasks.append((
             source_row,
@@ -1102,7 +1318,9 @@ def match_hf_ingredients():
 
     print("Remaining records:", len(pending_tasks))
 
-    completed_this_run = 0
+    # ------------------------------------------------------
+    # PHASE B EXECUTION
+    # ------------------------------------------------------
 
     with ThreadPoolExecutor(
         max_workers=MAX_WORKERS
@@ -1130,8 +1348,8 @@ def match_hf_ingredients():
 
             source_row, target = futures[future]
 
-            # Any API or processing error raises here.
-            # It must not be converted into No Match.
+            # API and processing errors propagate.
+            # They are not converted into No Match.
             result = future.result()
 
             record = {
@@ -1150,8 +1368,7 @@ def match_hf_ingredients():
             results.append(record)
             completed_rows.add(source_row)
 
-            completed_this_run += 1
-
+            # Save after each completed ingredient.
             save_mapping_checkpoint(results)
 
             print(
@@ -1167,7 +1384,8 @@ def match_hf_ingredients():
 
     if len(completed_rows) != len(ingredients):
         raise RuntimeError(
-            "M09 incomplete: not all ingredient records were matched."
+            "M09 incomplete: not all ingredient records "
+            "have a terminal status."
         )
 
     mapping_df = pd.DataFrame(results)
@@ -1179,7 +1397,7 @@ def match_hf_ingredients():
 
     mapping_df = mapping_df.sort_values(
         "_source_row"
-    )
+    ).reset_index(drop=True)
 
     if len(mapping_df) != len(ingredients):
         raise RuntimeError(
@@ -1187,14 +1405,21 @@ def match_hf_ingredients():
             "from input row count."
         )
 
-    if not (
-        mapping_df["matching_status"] == "COMPLETED"
+    if not mapping_df["matching_status"].isin(
+        VALID_STATUSES
     ).all():
         raise RuntimeError(
-            "M09 validation failed: unresolved matching records."
+            "M09 validation failed: invalid matching status."
         )
 
-    # Join mapping results back to the original M08 records.
+    if not mapping_df["match_type"].isin(
+        VALID_MATCH_TYPES
+    ).all():
+        raise RuntimeError(
+            "M09 validation failed: invalid match type."
+        )
+
+    # Join mapping results back to original M08 records.
     mapping_columns = [
         "_source_row",
         "agos_ingredient_id",
@@ -1210,19 +1435,21 @@ def match_hf_ingredients():
         validate="one_to_one",
     )
 
-    # Preserve the catalogue ID as a nullable integer.
+    # Preserve catalogue IDs as nullable integers.
     final_df["agos_ingredient_id"] = pd.to_numeric(
         final_df["agos_ingredient_id"],
         errors="coerce",
     ).astype("Int64")
 
-    # Remove the internal row identifier.
+    # Remove internal row identifier.
     final_df = final_df.drop(
         columns=["_source_row"]
     )
 
-    # Confirm No Match records have no catalogue ID or name.
-    no_match = final_df["match_type"] == "No Match"
+    # No Match records must not contain catalogue IDs or names.
+    no_match = (
+        final_df["match_type"] == "No Match"
+    )
 
     if final_df.loc[
         no_match,
@@ -1240,18 +1467,28 @@ def match_hf_ingredients():
             "No Match records must not contain A-GOS names."
         )
 
-    # Confirm all matched IDs are integers.
-    matched = final_df["agos_ingredient_id"].notna()
+    # Skipped records must not contain catalogue mappings.
+    skipped = (
+        final_df["matching_status"] == "SKIPPED"
+    )
 
-    if not final_df.loc[
-        matched,
+    if final_df.loc[
+        skipped,
         "agos_ingredient_id",
-    ].apply(lambda value: float(value).is_integer()).all():
+    ].notna().any():
         raise RuntimeError(
-            "Invalid non-integer A-GOS ingredient ID detected."
+            "SKIPPED records must not contain A-GOS IDs."
         )
 
-    # Only the four agreed mapping columns are appended.
+    if final_df.loc[
+        skipped,
+        "agos_ingredient_name",
+    ].notna().any():
+        raise RuntimeError(
+            "SKIPPED records must not contain A-GOS names."
+        )
+
+    # Confirm the expected four appended columns.
     expected_new_columns = [
         "agos_ingredient_id",
         "agos_ingredient_name",
@@ -1273,14 +1510,16 @@ def match_hf_ingredients():
     # SUMMARY AND LOGGING
     # ------------------------------------------------------
 
+    match_counts = final_df["match_type"].value_counts()
+
+    status_counts = final_df["matching_status"].value_counts()
+
     contextual_cost = sum(
         float(row.get("api_cost", 0) or 0)
-        for row in results
+        for row in mapping_df.to_dict("records")
     )
 
     total_api_cost = discovery_cost + contextual_cost
-
-    match_counts = final_df["match_type"].value_counts()
 
     print("\n" + "=" * 55)
     print("M09 COMPLETED")
@@ -1288,6 +1527,8 @@ def match_hf_ingredients():
 
     print("Input ingredient records:", len(ingredients))
     print("Output ingredient records:", len(final_df))
+
+    print("\nMATCH RESULTS")
 
     for match_type in [
         "Exact Match",
@@ -1300,14 +1541,17 @@ def match_hf_ingredients():
             f"{int(match_counts.get(match_type, 0))}"
         )
 
+    print("\nPROCESSING STATUS")
+
+    for status in ["COMPLETED", "SKIPPED"]:
+        print(
+            f"{status}: "
+            f"{int(status_counts.get(status, 0))}"
+        )
+
     print(
         "Matched catalogue IDs:",
         int(final_df["agos_ingredient_id"].notna().sum()),
-    )
-
-    print(
-        "Unmatched ingredients:",
-        int(no_match.sum()),
     )
 
     print("Candidate discovery API cost:", round(discovery_cost, 6))
@@ -1325,7 +1569,8 @@ def match_hf_ingredients():
             f"Equivalent: {int(match_counts.get('Equivalent Name', 0))}; "
             f"Acceptable Substitute: "
             f"{int(match_counts.get('Acceptable Substitute', 0))}; "
-            f"No Match: {int(match_counts.get('No Match', 0))}. "
+            f"No Match: {int(match_counts.get('No Match', 0))}; "
+            f"Skipped: {int(status_counts.get('SKIPPED', 0))}. "
             f"Aggregate API cost: ${total_api_cost:.6f}. "
             f"Output: {OUTPUT_PATH}."
         ),
@@ -1333,14 +1578,12 @@ def match_hf_ingredients():
 
     log_pipeline(
         "M09 Ingredient Catalogue Matching",
-        "Review",
+        "Decision",
         (
-            "Recipe ingredient 'water' is mapped deterministically "
-            "to A-GOS Mineral Water ID 1204 as an Equivalent Name. "
-            "This is a project-specific edge-case rule validated "
-            "against the catalogue; it is not a general assumption "
-            "that all water products are equivalent. No JEV API "
-            "call or API cost is incurred for this rule."
+            "The exact parsed ingredient 'water' is mapped "
+            "deterministically to A-GOS Mineral Water ID 1216 "
+            "as an Equivalent Name. No JEV API call or API cost "
+            "is incurred for this rule."
         ),
     )
 

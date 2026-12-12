@@ -99,23 +99,25 @@ def prepare_hf_quantity_conversion_input():
 
     log["action"] = log["action"].astype(str).str.upper()
 
-    log = log[log["action"].isin(["KEEP", "SUBSTITUTE"])].copy()
+    log = log[
+        log["action"].isin(["KEEP", "SUBSTITUTE"])
+    ].copy()
 
     # --------------------------------------------------
     # SELECT QUANTITY AND UNIT
     # --------------------------------------------------
 
-    log["input_quantity"] = log["quantity"]
-    log["input_unit"] = log["unit"]
+    log["input_quantity"] = log["quantity"].astype(object)
+    log["input_unit"] = log["unit"].astype(object)
 
     substitute_mask = log["action"] == "SUBSTITUTE"
 
     log.loc[substitute_mask, "input_quantity"] = (
-        log.loc[substitute_mask, "replacement_quantity"]
+        log.loc[substitute_mask, "replacement_quantity"].astype(object)
     )
 
     log.loc[substitute_mask, "input_unit"] = (
-        log.loc[substitute_mask, "replacement_unit"]
+        log.loc[substitute_mask, "replacement_unit"].astype(object)
     )
 
     # --------------------------------------------------
@@ -261,7 +263,7 @@ def prepare_hf_quantity_conversion_input():
     print(f"\nOutput saved: {output_file}")
 
     log_pipeline(
-        "M11 - Quantity Conversion Input",
+        "Quantity Conversion Input",
         "Decision",
         f"Prepared {len(output)} retained ingredient rows "
         "with A-GOS default UOM references.",
