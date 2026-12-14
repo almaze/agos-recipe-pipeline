@@ -20,13 +20,13 @@ from src.utils.pipeline_logger import log_pipeline
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-RECIPE_FILE = ORA_DIR / "ora_recipes_9.csv"
-INGREDIENT_FILE = ORA_DIR / "ora_ingredients_155.csv"
+RECIPE_FILE = ORA_DIR / "ora_recipes_7.csv"
+INGREDIENT_FILE = ORA_DIR / "ora_ingredients_12.csv"
 
-ADAPTED_RECIPES_FILE = ORA_DIR / "ora_recipes_adapted_16.csv"
-ADAPTATION_LOG_FILE = ORA_DIR / "ora_recipe_adaptation_log_16.csv"
-EXCLUSIONS_FILE = ORA_DIR / "ora_recipe_exclusions_16.csv"
-CHECKPOINT_FILE = ORA_DIR / "ora_recipe_adaptation_checkpoint_16.csv"
+ADAPTED_RECIPES_FILE = ORA_DIR / "ora_recipes_adapted_13.csv"
+ADAPTATION_LOG_FILE = ORA_DIR / "ora_recipe_adaptation_log_13.csv"
+EXCLUSIONS_FILE = ORA_DIR / "ora_recipe_exclusions_13.csv"
+CHECKPOINT_FILE = ORA_DIR / "ora_recipe_adaptation_checkpoint_13.csv"
 
 MODEL = "openai/gpt-4.1-mini"
 
@@ -742,15 +742,11 @@ def validate_response(response, recipe_id, required_rows):
                     f"Invalid replacement unit at index {index}."
                 )
 
-            if quantity is None and unit:
-                raise ValueError(
-                    "Replacement unit cannot be provided "
-                    "without a replacement quantity."
-                )
-
             item["replacement_quantity"] = quantity
             item["replacement_unit"] = (
-                unit.strip() if unit else None
+                unit.strip()
+                if quantity is not None and unit
+                else None
             )
 
         else:
@@ -1783,7 +1779,7 @@ def adapt_ora_recipes():
     print(f"Checkpoint: {CHECKPOINT_FILE}")
 
     log_pipeline(
-        "M16 Recipe Adaptation",
+        "Recipe Adaptation",
         "Decision",
         f"Processed {len(recipes)} recipes. "
         f"Retained {retained}, excluded {excluded}, "
@@ -1792,7 +1788,7 @@ def adapt_ora_recipes():
     )
 
     log_pipeline(
-        "M16 Recipe Adaptation",
+        "Recipe Adaptation",
         "Review",
         f"Validated {len(mapping)} ingredient records. "
         f"Output files generated successfully. "

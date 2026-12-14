@@ -8,28 +8,28 @@ from src.utils.pipeline_logger import log_pipeline
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
 ADAPTATION_LOG_FILE = (
-    ORA_DIR / "ora_recipe_adaptation_log_16.csv"
+    ORA_DIR / "ora_recipe_adaptation_log_13.csv"
 )
 
 ADAPTED_RECIPES_FILE = (
-    ORA_DIR / "ora_recipes_adapted_16.csv"
+    ORA_DIR / "ora_recipes_adapted_13.csv"
 )
 
 CATALOGUE_FILE = AGOS_RAW_DIR / "ingredients.csv"
 
 OUTPUT_FILE = (
-    ORA_DIR / "ora_quantity_conversion_input_17.csv"
+    ORA_DIR / "ora_quantity_conversion_input_14.csv"
 )
 
 
 def prepare_ora_quantity_conversion_input():
 
     print("\n" + "=" * 60)
-    print("M17 ORA QUANTITY CONVERSION INPUT")
+    print("ORA QUANTITY CONVERSION INPUT")
     print("=" * 60)
 
     log_pipeline(
-        "M17 Quantity Conversion Input",
+        "MQuantity Conversion Input",
         "Decision",
         "Prepare retained ORA KEEP and SUBSTITUTE ingredients "
         "for A-GOS quantity conversion.",
@@ -66,12 +66,12 @@ def prepare_ora_quantity_conversion_input():
 
     if missing:
         raise ValueError(
-            f"Missing M16 adaptation-log columns: {missing}"
+            f"Missing adaptation-log columns: {missing}"
         )
 
     if "recipe_id" not in retained_recipes.columns:
         raise ValueError(
-            "ora_recipes_adapted_16.csv must contain recipe_id."
+            "ora_recipes_adapted_13.csv must contain recipe_id."
         )
 
     if "id" not in catalogue.columns:

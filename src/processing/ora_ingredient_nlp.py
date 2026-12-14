@@ -13,8 +13,8 @@ from src.utils.pipeline_logger import log_pipeline
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-INPUT_FILE = ORA_DIR / "ora_ingredients_10.csv"
-OUTPUT_FILE = ORA_DIR / "ora_nlp_ingredients_11.csv"
+INPUT_FILE = ORA_DIR / "ora_ingredients_7.csv"
+OUTPUT_FILE = ORA_DIR / "ora_nlp_ingredients_8.csv"
 
 
 # --------------------------------------------------
@@ -325,7 +325,7 @@ def parse_ora_ingredients_nlp():
     # --------------------------------------------------
 
     log_pipeline(
-        "ORA M11",
+        "Ingredients Parsing",
         "Decision",
         (
             f"Applied the HF ingredient-parser NLP implementation "
@@ -338,7 +338,7 @@ def parse_ora_ingredients_nlp():
     )
 
     log_pipeline(
-        "ORA M11",
+        "Ingredients Parsing",
         "Review",
         (
             "Review NLP parsing output before introducing "

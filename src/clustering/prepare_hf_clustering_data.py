@@ -11,7 +11,7 @@ INPUT_FILE = (
     / "data"
     / "processed"
     / "hf"
-    / "hf_recipes_adapated_9.csv"
+    / "hf_recipes_adapted_9.csv"
 )
 
 OUTPUT_FILE = (
@@ -55,7 +55,7 @@ def main():
         )
 
     required_columns = [
-        "recipe_id",
+        "id",
         "description",
         "adapted_ingredients",
         "steps",
@@ -71,7 +71,7 @@ def main():
 
     output = pd.DataFrame({
         "source_dataset": "hugging face",
-        "source_recipe_id": df["recipe_id"],
+        "source_recipe_id": df["id"],
         "recipe_name": df[title_column],
         "description": df["description"],
         "ingredients": df["adapted_ingredients"],

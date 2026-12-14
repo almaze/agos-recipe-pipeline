@@ -29,8 +29,8 @@ INPUT_FILE = ORA_DIR / "ora_recipes_4.csv"
 OUTPUT_FILE = ORA_DIR / "ora_recipes_5.csv"
 CHECKPOINT_FILE = ORA_DIR / "ora_recipes_5_checkpoint.csv"
 
-BATCH_SIZE = 3
-MAX_CONCURRENT_REQUESTS = 3
+BATCH_SIZE = 5
+MAX_CONCURRENT_REQUESTS = 2
 MAX_RETRIES = 3
 REQUEST_TIMEOUT = 120
 
@@ -46,8 +46,10 @@ VALID_CATEGORIES = [
     "Side",
     "Soup",
     "Salad",
-    "Protein",
-    "Others",
+    "Appetizer",
+    "Dessert",
+    "Drink",
+    "Sauce & Dressing",
 ]
 
 MEAL_TYPES = [
@@ -57,14 +59,11 @@ MEAL_TYPES = [
     "Snack",
 ]
 
-CATEGORY_ID_MAPPING = {
-    "Main": 5,
-    "Side": 10,
-    "Soup": 3,
-    "Salad": None,
-    "Protein": None,
-    "Others": None,
-}
+VALID_STATUSES = [
+    "SUCCESS",
+    "REVIEW",
+    "FAILED",
+]
 
 CHECKPOINT_COLUMNS = [
     "row_position",
@@ -137,23 +136,28 @@ def validate_classification(result):
     if category not in VALID_CATEGORIES:
         return False
 
-    expected_id = CATEGORY_ID_MAPPING[category]
-    actual_id = result.get("category_id")
-
-    if expected_id is None:
-
-        if pd.notna(actual_id):
-            return False
-
-    elif pd.isna(actual_id) or int(actual_id) != expected_id:
+    # category_id must remain empty for every category.
+    if pd.notna(result.get("category_id")):
         return False
 
+    status = result.get("classification_status")
     meal_type = result.get("meal_type", "")
+
+    if status == "REVIEW":
+
+        # REVIEW is valid only when no meal type applies.
+        return meal_type == ""
+
+    if status != "SUCCESS":
+        return False
 
     if not isinstance(meal_type, str) or not meal_type.strip():
         return False
 
-    assigned = meal_type.split(";")
+    assigned = [
+        value.strip()
+        for value in meal_type.split(";")
+    ]
 
     if (
         not assigned
@@ -172,7 +176,8 @@ def validate_classification(result):
 def save_checkpoint_locked():
 
     """
-    Save successful classifications using atomic replacement.
+    Save completed SUCCESS and REVIEW classifications
+    using atomic replacement.
 
     This function must be called while checkpoint_lock is held.
     """
@@ -206,12 +211,16 @@ def save_checkpoint_locked():
 def load_checkpoint(df):
 
     """
-    Load successful classifications from the previous run.
+    Load completed classifications from the previous run.
 
     A checkpoint record is reused only when:
     - Its row position exists in the current input.
     - Its input signature is unchanged.
-    - Its classification result passes validation.
+    - Its category belongs to the current permitted categories.
+    - Its category_id is empty.
+    - Its status and meal-type combination pass validation.
+
+    Both SUCCESS and REVIEW records are reusable.
     """
 
     if not CHECKPOINT_FILE.exists():
@@ -267,19 +276,17 @@ def load_checkpoint(df):
             stale_count += 1
             continue
 
-        category_id = (
-            int(row["category_id"])
-            if pd.notna(row["category_id"])
-            else None
+        status = clean_value(
+            row["classification_status"]
         )
 
         result = {
             "row_position": position,
             "input_signature": current_signatures[position],
             "category": clean_value(row["category"]),
-            "category_id": category_id,
+            "category_id": None,
             "meal_type": clean_value(row["meal_type"]),
-            "classification_status": "SUCCESS",
+            "classification_status": status,
             "classification_cost": float(
                 row["classification_cost"]
                 if pd.notna(row["classification_cost"])
@@ -293,29 +300,40 @@ def load_checkpoint(df):
 
         loaded[position] = result
 
+    success_count = sum(
+        result["classification_status"] == "SUCCESS"
+        for result in loaded.values()
+    )
+
+    review_count = sum(
+        result["classification_status"] == "REVIEW"
+        for result in loaded.values()
+    )
+
     print("\nCHECKPOINT SUMMARY")
     print("=" * 50)
-    print(f"Valid successful records: {len(loaded)}")
+    print(f"Valid SUCCESS records: {success_count}")
+    print(f"Valid REVIEW records: {review_count}")
     print(f"Stale records ignored: {stale_count}")
     print(f"Invalid records ignored: {invalid_count}")
 
     return loaded
 
 
-def persist_successful_results(successful_results):
+def persist_completed_results(completed_results):
 
     """
-    Save newly successful records immediately.
+    Save newly completed SUCCESS and REVIEW records immediately.
 
     Thread-safe because batches run concurrently.
     """
 
-    if not successful_results:
+    if not completed_results:
         return
 
     with checkpoint_lock:
 
-        for result in successful_results:
+        for result in completed_results:
 
             position = result["row_position"]
 
@@ -344,10 +362,9 @@ def build_questions(batch):
             "type": "choice",
             "instructions": (
                 "Classify this recipe into exactly ONE of the "
-                "six permitted categories. Use its title, culture, "
-                "ingredients, and directions. If it does not clearly "
-                "fit Main, Side, Soup, Salad, or Protein, classify "
-                "it as Others."
+                "eight permitted categories. Use its title, culture, "
+                "ingredients, and directions. Select the category "
+                "that best describes the recipe itself."
             ),
             "criteria": {
                 "Main": (
@@ -367,14 +384,22 @@ def build_questions(batch):
                     "vegetables, fruits, legumes, grains, or other "
                     "ingredients assembled and served as a salad."
                 ),
-                "Protein": (
-                    "A preparation primarily centred on meat, poultry, "
-                    "fish, seafood, eggs, or plant-based protein, "
-                    "where the protein itself is the defining component."
+                "Appetizer": (
+                    "A small dish or starter normally served before "
+                    "the main course to stimulate the appetite."
                 ),
-                "Others": (
-                    "The recipe does not appropriately fit Main, "
-                    "Side, Soup, Salad, or Protein."
+                "Dessert": (
+                    "A sweet dish or preparation normally served "
+                    "at the end of a meal or as a sweet course."
+                ),
+                "Drink": (
+                    "A beverage or liquid preparation intended "
+                    "primarily for drinking."
+                ),
+                "Sauce & Dressing": (
+                    "A sauce, condiment, dip, gravy, dressing, "
+                    "or liquid or semi-liquid preparation primarily "
+                    "intended to accompany, season, or dress other food."
                 )
             }
         }
@@ -422,11 +447,11 @@ def build_batch_state(batch):
         "task": (
             "Classify every supplied recipe independently. "
             "For each recipe, assign exactly one category from "
-            "Main, Side, Soup, Salad, Protein, or Others. "
-            "Also independently evaluate Breakfast, Lunch, "
-            "Dinner, and Snack. Meal type is multi-label, so "
-            "multiple Yes answers are allowed. Do not mix "
-            "information between different recipes."
+            "Main, Side, Soup, Salad, Appetizer, Dessert, Drink, "
+            "or Sauce & Dressing. Also independently evaluate "
+            "Breakfast, Lunch, Dinner, and Snack. Meal type is "
+            "multi-label, so multiple Yes answers are allowed. "
+            "Do not mix information between different recipes."
         )
     }
 
@@ -499,20 +524,27 @@ def parse_recipe_answer(item, answers):
         if answer == "yes":
             selected_meal_types.append(meal_type)
 
+    # --------------------------------------------------------
+    # DETERMINE CLASSIFICATION STATUS
+    # --------------------------------------------------------
+
     if not selected_meal_types:
 
-        raise ValueError(
-            f"No valid meal type assigned to row "
-            f"{item['row_position']}."
-        )
+        meal_type_value = ""
+        classification_status = "REVIEW"
+
+    else:
+
+        meal_type_value = ";".join(selected_meal_types)
+        classification_status = "SUCCESS"
 
     return {
         "row_position": item["row_position"],
         "input_signature": item["input_signature"],
         "category": category,
-        "category_id": CATEGORY_ID_MAPPING[category],
-        "meal_type": ";".join(selected_meal_types),
-        "classification_status": "SUCCESS",
+        "category_id": None,
+        "meal_type": meal_type_value,
+        "classification_status": classification_status,
     }
 
 
@@ -524,7 +556,7 @@ def process_batch(batch_number, batch):
 
     pending = list(batch)
 
-    successful_results = []
+    completed_results = []
 
     accumulated_cost = {
         item["row_position"]: 0.0
@@ -601,7 +633,7 @@ def process_batch(batch_number, batch):
             # ------------------------------------------------
 
             next_pending = []
-            newly_successful = []
+            newly_completed = []
 
             for item in pending:
 
@@ -634,8 +666,8 @@ def process_batch(batch_number, batch):
                         accumulated_cost[item["row_position"]]
                     )
 
-                    newly_successful.append(recipe_result)
-                    successful_results.append(recipe_result)
+                    newly_completed.append(recipe_result)
+                    completed_results.append(recipe_result)
 
                 except Exception as error:
 
@@ -647,16 +679,27 @@ def process_batch(batch_number, batch):
                     next_pending.append(item)
 
             # ------------------------------------------------
-            # SAVE SUCCESSFUL RECIPES IMMEDIATELY
+            # SAVE SUCCESS AND REVIEW RECIPES IMMEDIATELY
             # ------------------------------------------------
 
-            persist_successful_results(newly_successful)
+            persist_completed_results(newly_completed)
 
             pending = next_pending
 
+            success_count = sum(
+                result["classification_status"] == "SUCCESS"
+                for result in newly_completed
+            )
+
+            review_count = sum(
+                result["classification_status"] == "REVIEW"
+                for result in newly_completed
+            )
+
             print(
                 f"Batch {batch_number}: "
-                f"{len(newly_successful)} newly successful, "
+                f"{success_count} SUCCESS, "
+                f"{review_count} REVIEW, "
                 f"{len(pending)} remaining."
             )
 
@@ -676,7 +719,7 @@ def process_batch(batch_number, batch):
 
     batch_results = {}
 
-    for result in successful_results:
+    for result in completed_results:
 
         batch_results[result["row_position"]] = result
 
@@ -733,7 +776,7 @@ def classify_ora_recipes():
 
     missing_columns = [
         column
-        for column in RECIPE_COLUMNS
+        for column in ["source_recipe_id"] + RECIPE_COLUMNS
         if column not in df.columns
     ]
 
@@ -741,6 +784,18 @@ def classify_ora_recipes():
 
         raise ValueError(
             f"Input file is missing columns: {missing_columns}"
+        )
+
+    if df["source_recipe_id"].isna().any():
+
+        raise ValueError(
+            "Input dataset contains missing source_recipe_id values."
+        )
+
+    if df["source_recipe_id"].duplicated().any():
+
+        raise ValueError(
+            "Input dataset contains duplicate source_recipe_id values."
         )
 
     if df.empty:
@@ -756,10 +811,12 @@ def classify_ora_recipes():
     # --------------------------------------------------------
 
     df["category"] = ""
+
     df["category_id"] = pd.Series(
         [pd.NA] * total_recipes,
         dtype="Int64"
     )
+
     df["meal_type"] = ""
     df["classification_status"] = "PENDING"
     df["classification_cost"] = 0.0
@@ -785,18 +842,20 @@ def classify_ora_recipes():
         checkpoint_records.update(loaded_checkpoint)
 
     # --------------------------------------------------------
-    # RESTORE SUCCESSFUL CLASSIFICATIONS
+    # RESTORE COMPLETED CLASSIFICATIONS
     # --------------------------------------------------------
 
     for position, result in loaded_checkpoint.items():
 
         df.at[position, "category"] = result["category"]
 
-        df.at[position, "category_id"] = result["category_id"]
+        df.at[position, "category_id"] = pd.NA
 
         df.at[position, "meal_type"] = result["meal_type"]
 
-        df.at[position, "classification_status"] = "SUCCESS"
+        df.at[position, "classification_status"] = (
+            result["classification_status"]
+        )
 
         df.at[position, "classification_cost"] = (
             result["classification_cost"]
@@ -810,7 +869,7 @@ def classify_ora_recipes():
 
     for position, row in df.iterrows():
 
-        if row["classification_status"] == "SUCCESS":
+        if row["classification_status"] in ("SUCCESS", "REVIEW"):
             continue
 
         records.append({
@@ -918,40 +977,46 @@ def classify_ora_recipes():
         df["classification_status"] == "SUCCESS"
     ]
 
-    failed = df[
-        df["classification_status"] != "SUCCESS"
+    review = df[
+        df["classification_status"] == "REVIEW"
     ]
 
-    if not successful["category"].isin(
+    failed = df[
+        df["classification_status"] == "FAILED"
+    ]
+
+    completed = df[
+        df["classification_status"].isin(["SUCCESS", "REVIEW"])
+    ]
+
+    if not df["classification_status"].isin(
+        VALID_STATUSES
+    ).all():
+
+        raise ValueError(
+            "Unexpected classification status found."
+        )
+
+    if not completed["category"].isin(
         VALID_CATEGORIES
     ).all():
 
         raise ValueError(
-            "Invalid category labels found."
+            "Invalid category labels found in completed recipes."
         )
 
-    for _, row in successful.iterrows():
+    if completed["category_id"].notna().any():
 
-        expected_id = CATEGORY_ID_MAPPING[row["category"]]
-        actual_id = row["category_id"]
-
-        if expected_id is None:
-
-            if pd.notna(actual_id):
-
-                raise ValueError(
-                    f"Unexpected category ID for {row['category']}."
-                )
-
-        elif pd.isna(actual_id) or int(actual_id) != expected_id:
-
-            raise ValueError(
-                f"Incorrect category ID for {row['category']}."
-            )
+        raise ValueError(
+            "category_id must remain empty for all completed recipes."
+        )
 
     for value in successful["meal_type"]:
 
-        assigned = value.split(";")
+        assigned = [
+            item.strip()
+            for item in value.split(";")
+        ]
 
         if (
             not assigned
@@ -962,6 +1027,12 @@ def classify_ora_recipes():
             raise ValueError(
                 f"Invalid meal type classification: {value}"
             )
+
+    if not review["meal_type"].eq("").all():
+
+        raise ValueError(
+            "REVIEW recipes must have an empty meal_type."
+        )
 
     # --------------------------------------------------------
     # SAVE FINAL OUTPUT
@@ -977,6 +1048,13 @@ def classify_ora_recipes():
         inplace=True
     )
 
+    # Move source_recipe_id to the first column.
+    # Preserve the relative order of all other columns.
+    columns = list(df.columns)
+    columns.remove("source_recipe_id")
+    columns.insert(0, "source_recipe_id")
+    df = df[columns]
+
     df.to_csv(
         OUTPUT_FILE,
         index=False,
@@ -988,6 +1066,7 @@ def classify_ora_recipes():
     # --------------------------------------------------------
 
     successful_count = len(successful)
+    review_count = len(review)
     failed_count = len(failed)
 
     total_cost = df["classification_cost"].sum()
@@ -995,21 +1074,22 @@ def classify_ora_recipes():
     print("\nORA M05 CLASSIFICATION SUMMARY")
     print("=" * 50)
     print(f"Total recipes: {total_recipes}")
-    print(f"Previously checkpointed: {already_completed}")
+    print(f"Previously completed: {already_completed}")
     print(f"Successful recipes: {successful_count}")
+    print(f"Recipes requiring review: {review_count}")
     print(f"Failed recipes: {failed_count}")
     print(f"Estimated API cost represented: ${total_cost:.6f}")
 
     print("\nCategory distribution:")
     print(
-        successful["category"]
+        completed["category"]
         .value_counts(dropna=False)
         .to_string()
     )
 
     print("\nCategory ID distribution:")
     print(
-        successful["category_id"]
+        completed["category_id"]
         .value_counts(dropna=False)
         .sort_index()
         .to_string()
@@ -1030,6 +1110,8 @@ def classify_ora_recipes():
     for meal_type, count in meal_counts.items():
         print(f"{meal_type}: {count}")
 
+    print(f"REVIEW (no applicable meal type): {review_count}")
+
     print(f"\nOutput saved to: {OUTPUT_FILE}")
     print(f"Checkpoint saved to: {CHECKPOINT_FILE}")
 
@@ -1042,11 +1124,15 @@ def classify_ora_recipes():
         "Decision",
         (
             f"Classified {successful_count} of {total_recipes} "
-            f"ORA recipes using JEV in batches of {BATCH_SIZE}, "
-            f"with {MAX_CONCURRENT_REQUESTS} concurrent requests. "
-            f"Previously checkpointed: {already_completed}. "
+            f"ORA recipes successfully using JEV in batches of "
+            f"{BATCH_SIZE}, with {MAX_CONCURRENT_REQUESTS} "
+            f"concurrent requests. Previously completed: "
+            f"{already_completed}. "
+            f"REVIEW (no applicable meal type): {review_count}. "
             f"Failed: {failed_count}. "
-            f"Estimated API cost represented: ${total_cost:.6f}."
+            f"Estimated API cost represented: ${total_cost:.6f}. "
+            f"Accepted categories: {', '.join(VALID_CATEGORIES)}. "
+            "category_id retained as NULL for all recipes."
         )
     )
 
@@ -1054,10 +1140,13 @@ def classify_ora_recipes():
         MILESTONE,
         "Review",
         (
-            "Review category assignments and multi-label meal "
-            "types. Main, Side, and Soup map to A-GOS category "
-            "IDs 5, 10, and 3 respectively. Salad, Protein, "
-            "and Others retain null category IDs."
+            f"{review_count} recipes require manual meal-type "
+            "review because JEV returned No for all four meal "
+            "types. Their category classifications are retained. "
+            "Review records are checkpointed and are not "
+            "reprocessed automatically. Category IDs have "
+            "intentionally not been assigned or mapped to "
+            "A-GOS reference IDs."
         )
     )
 
@@ -1069,7 +1158,7 @@ def classify_ora_recipes():
 
         raise ValueError(
             f"{MILESTONE} incomplete: {failed_count} recipes "
-            "failed classification. Successful recipes are "
-            "preserved in the checkpoint. Rerun the pipeline "
-            "to process only outstanding recipes."
+            "failed classification. Successful and REVIEW "
+            "recipes are preserved in the checkpoint. Rerun "
+            "the pipeline to process only outstanding recipes."
         )

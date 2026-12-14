@@ -61,6 +61,10 @@ CUISINE_ALIASES = {
     "philippines": "filipino",
     "filipino cuisine": "filipino",
 
+    "indonesian": "indonesian",
+    "indonesia": "indonesian",
+    "indonesian cuisine": "indonesian",
+
     "indian": "indian",
     "india": "indian",
     "indian cuisine": "indian",
@@ -75,7 +79,6 @@ CUISINE_ALIASES = {
     "ukrainian": "ukrainian",
     "ukraine": "ukrainian",
 }
-
 
 # =====================================================================
 # 3. TITLE NORMALIZATION

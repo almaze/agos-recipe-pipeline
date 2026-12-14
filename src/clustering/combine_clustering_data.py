@@ -29,8 +29,8 @@ EXPECTED_COLUMNS = [
 
 EXPECTED_COUNTS = {
     "A-GOS": 88,
-    "HF": 32,
-    "ORA": 232,
+    "HF": 323,
+    "ORA": 1262,
 }
 
 
@@ -121,8 +121,8 @@ def main():
 
     expected_distribution = {
         "agos": 88,
-        "hugging face": 32,
-        "open recipe archive": 232,
+        "hugging face": 323,
+        "open recipe archive": 1262,
     }
 
     if distribution != expected_distribution:

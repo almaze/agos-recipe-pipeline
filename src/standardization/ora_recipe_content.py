@@ -92,15 +92,27 @@ def extract_ora_recipe_content():
 
     df = pd.read_csv(input_file)
 
-    if "body" not in df.columns:
+    # Validate source recipe identifiers
+    if "source_recipe_id" not in df.columns:
         raise ValueError(
-            "ORA dataset must contain a 'body' column."
+            "Input dataset must contain a 'source_recipe_id' column."
+        )
+
+    if df["source_recipe_id"].isna().any():
+        raise ValueError(
+            "Input dataset contains missing source_recipe_id values."
+        )
+
+    if df["source_recipe_id"].duplicated().any():
+        raise ValueError(
+            "Input dataset contains duplicate source_recipe_id values."
         )
 
     log_pipeline(
-        "ORA M02",
+        "ORA M02 - Content Extraction",
         "Decision",
-        f"Loaded {len(df)} filtered recipes for content extraction."
+        f"Loaded {len(df)} filtered recipes. "
+        "Validated unique, non-missing source_recipe_id values."
     )
 
     extracted_content = df["body"].apply(extract_recipe_sections)
@@ -110,15 +122,8 @@ def extract_ora_recipe_content():
 
     columns = list(df.columns)
 
-    columns.remove("ingredients")
-    columns.remove("directions")
-
-    body_index = columns.index("body") + 1
-
-    columns[body_index:body_index] = [
-        "ingredients",
-        "directions",
-    ]
+    columns.remove("source_recipe_id")
+    columns.insert(0, "source_recipe_id")
 
     df = df[columns]
 
@@ -139,15 +144,17 @@ def extract_ora_recipe_content():
     ).sum()
 
     log_pipeline(
-        "ORA M02",
+        "ORA M02 - Content Extraction",
         "Decision",
-        f"Successfully extracted both sections from {complete_recipes} recipes."
+        f"Successfully extracted both sections from "
+        f"{complete_recipes} of {len(df)} recipes. "
+        "source_recipe_id preserved as the first output column."
     )
 
     if missing_ingredients > 0 or missing_directions > 0:
 
         log_pipeline(
-            "ORA M02",
+            "ORA M02 - Content Extraction",
             "Review",
             f"Missing ingredients: {missing_ingredients}; "
             f"missing directions: {missing_directions}."

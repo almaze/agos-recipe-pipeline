@@ -15,15 +15,15 @@ from src.utils.pipeline_logger import log_pipeline
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
 INPUT_FILE = (
-    ORA_DIR / "ora_quantity_conversion_input_17.csv"
+    ORA_DIR / "ora_quantity_conversion_input_14.csv"
 )
 
 OUTPUT_FILE = (
-    ORA_DIR / "ora_ingredient_recipe_17.csv"
+    ORA_DIR / "ora_ingredient_recipe_15.csv"
 )
 
 LOG_FILE = (
-    ORA_DIR / "ora_quantity_conversion_log_17.csv"
+    ORA_DIR / "ora_quantity_conversion_log_15.csv"
 )
 
 INGREDIENTS_FILE = AGOS_RAW_DIR / "ingredients.csv"
@@ -613,14 +613,14 @@ def find_manual_rule(
 def convert_ora_ingredient_quantities():
 
     print("\n" + "=" * 60)
-    print("M17 ORA INGREDIENT QUANTITY CONVERSION")
+    print("ORA INGREDIENT QUANTITY CONVERSION")
     print("=" * 60)
 
     log_pipeline(
-        "M17 Quantity Conversion",
+        "Quantity Conversion",
         "Decision",
         "Convert retained ORA ingredient quantities using "
-        "the HF conversion method, A-GOS UOM references, "
+        "A-GOS UOM references, "
         "and documented ORA-specific source measures.",
     )
 

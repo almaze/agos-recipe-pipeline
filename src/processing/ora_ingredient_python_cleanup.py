@@ -12,8 +12,8 @@ from src.utils.pipeline_logger import log_pipeline
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-INPUT_FILE = ORA_DIR / "ora_nlp_ingredients_11.csv"
-OUTPUT_FILE = ORA_DIR / "ora_python_ingredients_12.csv"
+INPUT_FILE = ORA_DIR / "ora_nlp_ingredients_8.csv"
+OUTPUT_FILE = ORA_DIR / "ora_python_ingredients_9.csv"
 
 
 # ============================================================
@@ -387,7 +387,7 @@ def cleanup_ingredient_row(row):
 
 def cleanup_ora_ingredients_python():
 
-    print("\nStarting ORA M12 - Python Ingredient Cleanup")
+    print("\nStarting Python Ingredient Cleanup")
     print("=" * 55)
 
     if not INPUT_FILE.exists():
@@ -590,7 +590,7 @@ def cleanup_ora_ingredients_python():
     # --------------------------------------------------------
 
     log_pipeline(
-        "ORA M12",
+        "Python CleanUp",
         "Decision",
         (
             f"Python ingredient cleanup completed. "
@@ -603,7 +603,7 @@ def cleanup_ora_ingredients_python():
     if review > 0 or llm_required > 0:
 
         log_pipeline(
-            "ORA M12",
+            "Python CleanUp",
             "Review",
             (
                 f"{review} rows require review and "

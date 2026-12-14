@@ -1,6 +1,4 @@
 
-import re
-
 import pandas as pd
 from rapidfuzz import fuzz
 
@@ -8,121 +6,23 @@ from config import PROCESSED_DATA_DIR
 from src.utils.pipeline_logger import log_pipeline
 
 
-# ============================================================
-# CONFIGURATION
-# ============================================================
-
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
 INPUT_FILE = ORA_DIR / "ora_recipes_3.csv"
 OUTPUT_FILE = ORA_DIR / "ora_recipes_4.csv"
 
 
-# ============================================================
-# EXPLICIT RECIPE EXCLUSIONS
-# ============================================================
-
-EXCLUDED_RECIPE_TITLES = {
-    "Cream of Cinnamon",
-    "Cream of Citron",
-    "Cream of Cloves",
-    "Cream of Mint",
-    "Cream of Noyau",
-    "Cream of Vanilla",
-    "Pomade Divine",
-    "Pomade for Hair that is Falling Off",
-    "Pomatum",
-    "Rose Cream",
-    "Rose Lip-salve",
-    "Round Plum Pickle",
-}
-
-
-# ============================================================
-# DESSERT KEYWORDS
-# ============================================================
-
-DESSERT_KEYWORDS = [
-    "cake", "cheesecake", "pudding", "frosting", "icing",
-    "ice cream", "iced cream", "sorbet", "sherbet", "mousse",
-    "meringue", "custard", "tart", "sweetmeat", "sweetmeats",
-    "candy", "candied", "confection", "confectionery",
-    "macaroon", "marshmallow", "jelly", "jam", "preserve",
-    "preserves", "fruit fool", "trifle", "blancmange",
-    "fudge", "caramel", "sweet roll", "sweet rolls",
-    "sweet biscuit", "sweet biscuits",
-]
-
-
-# ============================================================
-# DRINK KEYWORDS
-# ============================================================
-
-DRINK_KEYWORDS = [
-    "sarbat", "sharbat", "sherbet", "punch", "lemonade",
-    "cordial", "beverage", "beverages", "drink", "drinks",
-    "cocktail", "tea", "coffee", "chocolate drink",
-    "fruit juice", "juice", "syrup",
-]
-
-
-# ============================================================
-# APPETIZER KEYWORDS
-# ============================================================
-
-APPETIZER_KEYWORDS = [
-    "appetizer", "appetizers", "appetiser", "appetisers",
-    "starter", "starters", "hors d'oeuvre", "hors d’œuvre",
-    "canape", "canapes", "amuse-bouche", "amuse bouche",
-    "finger food", "tapas",
-]
-
-
-# ============================================================
-# REGEX HELPER
-# ============================================================
-
-def build_pattern(keywords):
-    """
-    Build a case-insensitive regex using word boundaries.
-    """
-
-    return re.compile(
-        r"\b(?:"
-        + "|".join(re.escape(keyword) for keyword in keywords)
-        + r")\b",
-        flags=re.IGNORECASE,
-    )
-
-
-# ============================================================
-# TEXT NORMALIZATION
-# ============================================================
-
 def normalize_text(value):
-    """
-    Normalize text for exact title matching and fuzzy comparison.
-    """
+    """Normalize text for duplicate comparison."""
 
     if pd.isna(value):
         return ""
 
     text = str(value).lower().strip()
-    text = re.sub(r"\s+", " ", text)
+    text = " ".join(text.split())
 
     return text
 
-
-# Pre-normalize the explicit exclusion titles.
-NORMALIZED_EXCLUDED_TITLES = {
-    normalize_text(title)
-    for title in EXCLUDED_RECIPE_TITLES
-}
-
-
-# ============================================================
-# RECIPE COMPLETENESS
-# ============================================================
 
 def recipe_completeness_score(row):
     """
@@ -155,10 +55,6 @@ def recipe_completeness_score(row):
     return available_fields, total_characters
 
 
-# ============================================================
-# RAPIDFUZZ DUPLICATE DETECTION
-# ============================================================
-
 def remove_duplicate_recipes(df):
     """
     Identify likely duplicate recipes using RapidFuzz.
@@ -177,15 +73,6 @@ def remove_duplicate_recipes(df):
     """
 
     df = df.reset_index(drop=True).copy()
-
-    if "cuisine_id" not in df.columns:
-        raise ValueError("Missing required column: cuisine_id")
-
-    if "title" not in df.columns:
-        raise ValueError("Missing required column: title")
-
-    if "ingredients" not in df.columns:
-        raise ValueError("Missing required column: ingredients")
 
     normalized_titles = {
         i: normalize_text(df.at[i, "title"])
@@ -267,7 +154,7 @@ def remove_duplicate_recipes(df):
 
         retained_positions.extend(group_retained)
 
-    # Recipes without cuisine_id are retained.
+    # Retain recipes without cuisine_id.
     missing_cuisine_positions = df.index[
         df["cuisine_id"].isna()
     ].tolist()
@@ -281,147 +168,101 @@ def remove_duplicate_recipes(df):
     return result_df, duplicate_count
 
 
-# ============================================================
-# MAIN ORA M04 FUNCTION
-# ============================================================
-
 def deduplicate_ora_recipes():
 
-    print("\nStarting ORA recipe filtering and deduplication...")
+    print("\nStarting ORA recipe deduplication...")
 
     # --------------------------------------------------------
-    # 1. Validate input
+    # 1. Validate input file
     # --------------------------------------------------------
 
     if not INPUT_FILE.exists():
         raise FileNotFoundError(
-            f"Input file not found: {INPUT_FILE}"
+            f"Required input file not found: {INPUT_FILE}. "
+            "ORA M03 must be completed before running M04."
         )
 
     df = pd.read_csv(INPUT_FILE)
 
-    if "title" not in df.columns:
+    required_columns = [
+        "source_recipe_id",
+        "title",
+        "cuisine_id",
+        "ingredients",
+    ]
+
+    missing_columns = [
+        column for column in required_columns
+        if column not in df.columns
+    ]
+
+    if missing_columns:
         raise ValueError(
-            "Input dataset must contain a 'title' column."
+            f"Missing required columns in ORA M04 input: "
+            f"{missing_columns}"
         )
 
-    if "cuisine_id" not in df.columns:
+    if df["source_recipe_id"].isna().any():
         raise ValueError(
-            "Input dataset must contain a 'cuisine_id' column."
+            "Input contains missing source_recipe_id values."
+        )
+
+    if df["source_recipe_id"].duplicated().any():
+        raise ValueError(
+            "Input contains duplicate source_recipe_id values."
         )
 
     original_count = len(df)
 
     print(f"Original recipes: {original_count}")
 
-    # --------------------------------------------------------
-    # 2. Build keyword patterns
-    # --------------------------------------------------------
-
-    dessert_pattern = build_pattern(DESSERT_KEYWORDS)
-    drink_pattern = build_pattern(DRINK_KEYWORDS)
-    appetizer_pattern = build_pattern(APPETIZER_KEYWORDS)
-
-    titles = df["title"].fillna("").astype(str)
-
-    normalized_titles = titles.map(normalize_text)
-
-    # --------------------------------------------------------
-    # 3. Identify explicit title exclusions
-    # --------------------------------------------------------
-
-    explicit_exclusion_mask = normalized_titles.isin(
-        NORMALIZED_EXCLUDED_TITLES
-    )
-
-    explicit_exclusion_count = int(
-        explicit_exclusion_mask.sum()
+    log_pipeline(
+        "ORA M04 - Deduplication",
+        "Decision",
+        f"Input validation passed. Loaded {original_count} recipes "
+        "from ora_recipes_3.csv with valid, unique source_recipe_id values."
     )
 
     # --------------------------------------------------------
-    # 4. Identify unwanted recipe categories
-    # --------------------------------------------------------
-
-    dessert_mask = titles.str.contains(
-        dessert_pattern,
-        na=False,
-    )
-
-    drink_mask = titles.str.contains(
-        drink_pattern,
-        na=False,
-    )
-
-    appetizer_mask = titles.str.contains(
-        appetizer_pattern,
-        na=False,
-    )
-
-    keyword_exclusion_mask = (
-        dessert_mask |
-        drink_mask |
-        appetizer_mask
-    )
-
-    # Combine all exclusions without double-counting rows.
-    excluded_mask = (
-        explicit_exclusion_mask |
-        keyword_exclusion_mask
-    )
-
-    filtered_count = int(excluded_mask.sum())
-
-    # --------------------------------------------------------
-    # 5. Remove excluded recipes
-    # --------------------------------------------------------
-
-    candidates_df = df.loc[~excluded_mask].copy()
-
-    after_filtering_count = len(candidates_df)
-
-    # --------------------------------------------------------
-    # 6. Remove duplicates using RapidFuzz
+    # 2. Remove duplicates using RapidFuzz
     # --------------------------------------------------------
 
     print("\nRunning RapidFuzz duplicate detection...")
 
-    final_df, duplicate_count = remove_duplicate_recipes(
-        candidates_df
-    )
+    final_df, duplicate_count = remove_duplicate_recipes(df)
 
     final_count = len(final_df)
 
     # --------------------------------------------------------
-    # 7. Validate results
+    # 3. Validate results
     # --------------------------------------------------------
 
-    if final_count + duplicate_count != after_filtering_count:
+    if final_count + duplicate_count != original_count:
         raise ValueError(
             "Deduplication validation failed: "
             "retained recipes plus duplicates do not equal "
-            "the filtered recipe count."
+            "the original recipe count."
         )
 
-    if final_df["cuisine_id"].isna().sum() != candidates_df["cuisine_id"].isna().sum():
+    if final_df["source_recipe_id"].duplicated().any():
         raise ValueError(
-            "Cuisine ID validation failed: recipes with missing "
-            "cuisine IDs were unexpectedly removed."
+            "Deduplication output contains duplicate source_recipe_id values."
         )
 
-    remaining_excluded = final_df["title"].map(
-        normalize_text
-    ).isin(NORMALIZED_EXCLUDED_TITLES).sum()
-
-    if remaining_excluded:
+    if final_df["source_recipe_id"].isna().any():
         raise ValueError(
-            "Explicitly excluded recipe titles remain in the output."
+            "Deduplication output contains missing source_recipe_id values."
         )
+
+    # Move only source_recipe_id to the first column.
+    columns = list(final_df.columns)
+    columns.remove("source_recipe_id")
+    columns.insert(0, "source_recipe_id")
+    final_df = final_df[columns]
 
     # --------------------------------------------------------
-    # 8. Save final dataset
+    # 4. Save output
     # --------------------------------------------------------
-
-    ORA_DIR.mkdir(parents=True, exist_ok=True)
 
     final_df.to_csv(
         OUTPUT_FILE,
@@ -430,56 +271,35 @@ def deduplicate_ora_recipes():
     )
 
     # --------------------------------------------------------
-    # 9. Pipeline decision logging
+    # 5. Pipeline logging
     # --------------------------------------------------------
 
     log_pipeline(
-        "ORA M04",
+        "ORA M04 - Deduplication",
         "Decision",
-        "Excluded drinks, desserts and appetizers using "
-        "predefined recipe-title keywords."
-    )
-
-    log_pipeline(
-        "ORA M04",
-        "Decision",
-        f"Explicitly excluded {explicit_exclusion_count} "
-        "recipes with irrelevant or non-food titles."
-    )
-
-    log_pipeline(
-        "ORA M04",
-        "Decision",
-        "Removed duplicate recipes using RapidFuzz, comparing "
-        "recipe titles and ingredients within the same cuisine_id. "
+        "Applied RapidFuzz duplicate detection within the same "
+        "cuisine_id. Title similarity threshold: 90; ingredient "
+        "similarity threshold: 85; title-only threshold when "
+        "ingredient information is unavailable: 98. "
         "The most complete recipe was retained."
     )
 
     log_pipeline(
-        "ORA M04",
+        "ORA M04 - Deduplication",
         "Decision",
-        f"Filtering excluded {filtered_count} recipes; "
-        f"RapidFuzz removed {duplicate_count} duplicates; "
-        f"{final_count} recipes were retained."
+        f"Duplicate detection removed {duplicate_count} recipes. "
+        f"{final_count} of {original_count} recipes were retained."
     )
 
     # --------------------------------------------------------
-    # 10. Print summary
+    # 6. Print summary
     # --------------------------------------------------------
 
-    print("\nORA M04 filtering and deduplication summary")
-    print("--------------------------------------------")
-
+    print("\nORA M04 deduplication summary")
+    print("--------------------------------")
     print(f"Original recipes: {original_count}")
-    print(f"Desserts identified: {int(dessert_mask.sum())}")
-    print(f"Drinks identified: {int(drink_mask.sum())}")
-    print(f"Appetizers identified: {int(appetizer_mask.sum())}")
-    print(f"Explicit title exclusions: {explicit_exclusion_count}")
-    print(f"Total recipes excluded: {filtered_count}")
-    print(f"Recipes after category filtering: {after_filtering_count}")
     print(f"Duplicate recipes removed: {duplicate_count}")
     print(f"Final recipes retained: {final_count}")
-
-    print(f"\nOutput saved to: {OUTPUT_FILE}")
+    print(f"Output saved to: {OUTPUT_FILE}")
 
     return final_df

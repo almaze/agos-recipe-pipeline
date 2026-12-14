@@ -13,8 +13,12 @@ from src.utils.pipeline_logger import log_pipeline
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-INPUT_FILE = ORA_DIR / "ora_recipes_9.csv"
-OUTPUT_FILE = ORA_DIR / "ora_ingredients_10.csv"
+INPUT_FILE = ORA_DIR / "ora_recipes_6.csv"
+RECIPE_OUTPUT_FILE = ORA_DIR / "ora_recipes_7.csv"
+INGREDIENT_OUTPUT_FILE = ORA_DIR / "ora_ingredients_7.csv"
+
+LAST_HF_RECIPE_ID = 766
+START_RECIPE_ID = LAST_HF_RECIPE_ID + 1
 
 
 # --------------------------------------------------
@@ -58,7 +62,11 @@ def extract_ingredient_lines(value):
 
 def extract_ora_ingredients():
 
-    print("\nStarting ORA M10 ingredient extraction...")
+    print("\nStarting ORA M09: Recipe IDs and Ingredient Extraction...")
+
+    # --------------------------------------------------
+    # LOAD AND VALIDATE INPUT
+    # --------------------------------------------------
 
     if not INPUT_FILE.exists():
         raise FileNotFoundError(
@@ -67,9 +75,13 @@ def extract_ora_ingredients():
 
     recipes = pd.read_csv(INPUT_FILE)
 
+    if recipes.empty:
+        raise ValueError("Input recipe dataset is empty.")
+
     required_columns = [
-        "recipe_id",
-        "ingredients"
+        "title",
+        "ingredients",
+        "directions"
     ]
 
     missing_columns = [
@@ -83,8 +95,32 @@ def extract_ora_ingredients():
             f"Missing required columns: {missing_columns}"
         )
 
-    if recipes.empty:
-        raise ValueError("Input recipe dataset is empty.")
+    if "recipe_id" in recipes.columns:
+        raise ValueError(
+            "The input already contains a recipe_id column. "
+            "Refusing to overwrite existing IDs."
+        )
+
+    total_recipes = len(recipes)
+
+    print(f"Recipes received: {total_recipes}")
+    print(f"Last HF recipe ID: {LAST_HF_RECIPE_ID}")
+    print(f"First ORA recipe ID: {START_RECIPE_ID}")
+
+    # --------------------------------------------------
+    # ASSIGN RECIPE IDS
+    # --------------------------------------------------
+
+    recipes.insert(
+        0,
+        "recipe_id",
+        range(
+            START_RECIPE_ID,
+            START_RECIPE_ID + total_recipes
+        )
+    )
+
+    expected_last_id = START_RECIPE_ID + total_recipes - 1
 
     if recipes["recipe_id"].isna().any():
         raise ValueError("Missing recipe IDs detected.")
@@ -92,12 +128,17 @@ def extract_ora_ingredients():
     if recipes["recipe_id"].duplicated().any():
         raise ValueError("Duplicate recipe IDs detected.")
 
+    if recipes["recipe_id"].iloc[0] != START_RECIPE_ID:
+        raise ValueError("Incorrect first recipe ID.")
+
+    if recipes["recipe_id"].iloc[-1] != expected_last_id:
+        raise ValueError("Incorrect last recipe ID.")
+
     # --------------------------------------------------
     # EXTRACT INGREDIENTS
     # --------------------------------------------------
 
     extracted_records = []
-
     recipes_without_ingredients = []
 
     for _, recipe in recipes.iterrows():
@@ -133,7 +174,7 @@ def extract_ora_ingredients():
     )
 
     # --------------------------------------------------
-    # VALIDATION
+    # VALIDATE INGREDIENTS
     # --------------------------------------------------
 
     if ingredients_df.empty:
@@ -164,16 +205,21 @@ def extract_ora_ingredients():
     )
 
     # --------------------------------------------------
-    # SAVE OUTPUT
+    # SAVE OUTPUTS
     # --------------------------------------------------
 
-    OUTPUT_FILE.parent.mkdir(
+    ORA_DIR.mkdir(
         parents=True,
         exist_ok=True
     )
 
+    recipes.to_csv(
+        RECIPE_OUTPUT_FILE,
+        index=False
+    )
+
     ingredients_df.to_csv(
-        OUTPUT_FILE,
+        INGREDIENT_OUTPUT_FILE,
         index=False
     )
 
@@ -181,29 +227,31 @@ def extract_ora_ingredients():
     # REPORT
     # --------------------------------------------------
 
-    print("\nORA M10 EXTRACTION RESULTS")
-    print("=" * 50)
-
-    print(f"Recipes received: {len(recipes)}")
-    print(f"Recipes represented: {len(represented_recipe_ids)}")
-    print(f"Recipes without ingredients: {len(recipes_without_ingredients)}")
-    print(f"Total extracted ingredients: {len(ingredients_df)}")
-    print(f"Missing recipe IDs in output: {len(missing_recipe_ids)}")
-
-    print("\nIngredient count statistics:")
-
     ingredient_counts = (
         ingredients_df
         .groupby("recipe_id")
         .size()
     )
 
+    print("\nORA M09 RESULTS")
+    print("=" * 50)
+
+    print(f"Recipes processed: {total_recipes}")
+    print(f"First recipe ID: {START_RECIPE_ID}")
+    print(f"Last recipe ID: {expected_last_id}")
+    print(f"Unique recipe IDs: {recipes['recipe_id'].nunique()}")
+
+    print(f"\nTotal extracted ingredients: {len(ingredients_df)}")
+    print(f"Recipes represented: {len(represented_recipe_ids)}")
+    print(f"Recipes without ingredients: {len(recipes_without_ingredients)}")
+    print(f"Recipes missing from ingredient output: {len(missing_recipe_ids)}")
+
+    print("\nIngredient count statistics:")
     print(f"Average: {ingredient_counts.mean():.2f}")
     print(f"Minimum: {ingredient_counts.min()}")
     print(f"Maximum: {ingredient_counts.max()}")
 
     print("\nSample extracted ingredients:")
-
     print(
         ingredients_df.head(15).to_string(index=False)
     )
@@ -217,21 +265,23 @@ def extract_ora_ingredients():
     # --------------------------------------------------
 
     log_pipeline(
-        "ORA M10",
+        "ORA M09",
         "Decision",
         (
-            "Decision: Extract individual ingredient lines "
-            "from the original Markdown ingredient content "
-            "using newline separation and removal of Markdown "
-            "bullet markers. Preserve original ingredient "
-            "wording and associate every extracted line with "
-            "its parent recipe_id. No ingredient parsing, "
-            "normalization, or classification is performed "
-            "during extraction."
+            "Combined recipe ID assignment and ingredient extraction. "
+            "All processed ORA recipes are retained without stratification. "
+            "Sequential recipe IDs begin at 767, immediately after the "
+            "last HF recipe ID of 766. Ingredient content is split into "
+            "individual lines, with Markdown bullet markers removed. "
+            "Original ingredient wording is preserved. Each extracted "
+            "ingredient is associated with its parent recipe_id. "
+            "No ingredient parsing, normalization, or classification "
+            "is performed at this stage."
         )
     )
 
-    print("\nORA M10 completed successfully.")
-    print(f"Output saved to: {OUTPUT_FILE}")
+    print("\nORA M09 completed successfully.")
+    print(f"Recipe output: {RECIPE_OUTPUT_FILE}")
+    print(f"Ingredient output: {INGREDIENT_OUTPUT_FILE}")
 
-    return ingredients_df
+    return recipes, ingredients_df

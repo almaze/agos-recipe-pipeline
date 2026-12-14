@@ -27,3 +27,15 @@ notebooks/*
 # IDE and notebook temporary files
 .idea/
 .ipynb_checkpoints/
+
+# Generated final deliverables
+deliverables/
+
+# Jupyter notebook checkpoints
+.ipynb_checkpoints/
+# Local deliverable preparation scripts
+scripts/final_ingredient_recipe.py
+scripts/final_recipes.py
+
+# Generated deliverables
+deliverables/

@@ -22,12 +22,13 @@ API_URL = "https://openrouter.ai/api/alpha/decisions"
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-INGREDIENT_INPUT = ORA_DIR / "ora_ingredients_13.csv"
-RECIPE_INPUT = ORA_DIR / "ora_recipes_9.csv"
-OUTPUT_PATH = ORA_DIR / "ora_ingredients_14.csv"
+INGREDIENT_INPUT = ORA_DIR / "ora_ingredients_10.csv"
+RECIPE_INPUT = ORA_DIR / "ora_recipes_7.csv"
+OUTPUT_PATH = ORA_DIR / "ora_ingredients_11.csv"
+CHECKPOINT_PATH = ORA_DIR / "ora_ingredients_11_checkpoint.csv"
 
 BATCH_SIZE = 5
-MAX_CONCURRENT_REQUESTS = 3
+MAX_CONCURRENT_REQUESTS = 1
 MAX_RETRIES = 3
 REQUEST_TIMEOUT = 120
 
@@ -195,6 +196,183 @@ def normalize_choice(value):
         return "No"
 
     raise ValueError(f"Invalid classification answer: {value}")
+
+
+# ==========================================================
+# CHECKPOINT MANAGEMENT
+# ==========================================================
+
+CHECKPOINT_COLUMNS = [
+    "row_id",
+    "recipe_id",
+    "original_ingredient",
+    "is_substitutable",
+    "is_omittable",
+    "model",
+    "input_file",
+]
+
+
+def load_checkpoint(ingredients_df):
+    """
+    Load and validate previously completed classifications.
+
+    Only successful classifications are stored in the checkpoint.
+    """
+
+    if not CHECKPOINT_PATH.exists():
+        print("No existing checkpoint found. Starting fresh.")
+        return {}
+
+    checkpoint_df = pd.read_csv(CHECKPOINT_PATH)
+
+    missing = [
+        column
+        for column in CHECKPOINT_COLUMNS
+        if column not in checkpoint_df.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            f"Checkpoint is missing columns: {missing}"
+        )
+
+    if checkpoint_df.empty:
+        print("Existing checkpoint is empty. Starting fresh.")
+        return {}
+
+    if not checkpoint_df["model"].eq(MODEL_NAME).all():
+        raise ValueError(
+            "Checkpoint model does not match the current model."
+        )
+
+    if not checkpoint_df["input_file"].eq(
+        INGREDIENT_INPUT.name
+    ).all():
+        raise ValueError(
+            "Checkpoint input file does not match the current input."
+        )
+
+    if checkpoint_df["row_id"].duplicated().any():
+        raise ValueError(
+            "Duplicate row IDs found in the checkpoint."
+        )
+
+    completed = {}
+
+    for _, saved in checkpoint_df.iterrows():
+
+        try:
+            row_id = int(saved["row_id"])
+        except (ValueError, TypeError):
+            raise ValueError(
+                f"Invalid row ID in checkpoint: {saved['row_id']}"
+            )
+
+        if row_id < 0 or row_id >= len(ingredients_df):
+            raise ValueError(
+                f"Checkpoint row ID {row_id} is outside the input dataset."
+            )
+
+        current = ingredients_df.loc[row_id]
+
+        saved_recipe_id = normalize_recipe_id(
+            saved["recipe_id"]
+        )
+
+        current_recipe_id = normalize_recipe_id(
+            current["recipe_id"]
+        )
+
+        saved_original = clean_value(
+            saved["original_ingredient"]
+        )
+
+        current_original = clean_value(
+            current["original_ingredient"]
+        )
+
+        if (
+            saved_recipe_id != current_recipe_id
+            or saved_original != current_original
+        ):
+            raise ValueError(
+                f"Checkpoint identity mismatch for row {row_id}. "
+                "The input data may have changed."
+            )
+
+        completed[row_id] = {
+            "is_substitutable": normalize_choice(
+                saved["is_substitutable"]
+            ),
+            "is_omittable": normalize_choice(
+                saved["is_omittable"]
+            ),
+        }
+
+    print(
+        f"Checkpoint loaded: {len(completed)} "
+        "previously completed records."
+    )
+
+    return completed
+
+
+def save_checkpoint(ingredients_df, successful_records):
+    """
+    Save all successful classifications atomically.
+
+    Failed batches are never added to the checkpoint.
+    """
+
+    checkpoint_records = []
+
+    for row_id, result in successful_records.items():
+
+        row = ingredients_df.loc[row_id]
+
+        checkpoint_records.append({
+            "row_id": row_id,
+            "recipe_id": normalize_recipe_id(
+                row["recipe_id"]
+            ),
+            "original_ingredient": clean_value(
+                row["original_ingredient"]
+            ),
+            "is_substitutable": result["is_substitutable"],
+            "is_omittable": result["is_omittable"],
+            "model": MODEL_NAME,
+            "input_file": INGREDIENT_INPUT.name,
+        })
+
+    checkpoint_df = pd.DataFrame(
+        checkpoint_records,
+        columns=CHECKPOINT_COLUMNS,
+    )
+
+    CHECKPOINT_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temp_path = CHECKPOINT_PATH.with_name(
+        CHECKPOINT_PATH.stem + ".tmp.csv"
+    )
+
+    checkpoint_df.to_csv(
+        temp_path,
+        index=False,
+    )
+
+    os.replace(
+        temp_path,
+        CHECKPOINT_PATH,
+    )
+
+    print(
+        f"Checkpoint saved: {len(successful_records)} "
+        "successful records."
+    )
 
 
 # ==========================================================
@@ -551,7 +729,9 @@ def classify_ora_ingredients():
     total_skipped = int(failed_mask.sum())
 
     print(f"Eligible for classification: {total_eligible}")
-    print(f"Skipped because llm_status is FAILED: {total_skipped}")
+    print(
+        f"Skipped because llm_status is FAILED: {total_skipped}"
+    )
 
     # ------------------------------------------------------
     # PREPARE CLASSIFICATION RECORDS
@@ -599,17 +779,58 @@ def classify_ora_ingredients():
         )
 
     # ------------------------------------------------------
-    # CREATE BATCHES
+    # LOAD CHECKPOINT
+    # ------------------------------------------------------
+
+    successful_records = load_checkpoint(ingredients_df)
+
+    # Restore previously completed classifications.
+    for row_id, result in successful_records.items():
+
+        if failed_mask.iloc[row_id]:
+            raise ValueError(
+                f"Checkpoint contains a classification for "
+                f"FAILED parsing record {row_id}."
+            )
+
+        ingredients_df.at[
+            row_id, "is_substitutable"
+        ] = result["is_substitutable"]
+
+        ingredients_df.at[
+            row_id, "is_omittable"
+        ] = result["is_omittable"]
+
+        ingredients_df.at[
+            row_id, "classification_status"
+        ] = "COMPLETED"
+
+    # Only records without saved classifications are processed.
+    records_to_process = [
+        record
+        for record in records
+        if record["row_id"] not in successful_records
+    ]
+
+    print(
+        f"Previously completed records: {len(successful_records)}"
+    )
+
+    print(
+        f"Remaining records to process: {len(records_to_process)}"
+    )
+
+    # ------------------------------------------------------
+    # CREATE REMAINING BATCHES
     # ------------------------------------------------------
 
     batches = [
-        records[i:i + BATCH_SIZE]
-        for i in range(0, len(records), BATCH_SIZE)
+        records_to_process[i:i + BATCH_SIZE]
+        for i in range(0, len(records_to_process), BATCH_SIZE)
     ]
 
-    print(f"JEV batches: {len(batches)}")
+    print(f"JEV batches remaining: {len(batches)}")
 
-    successful_records = {}
     failed_classification_ids = set()
 
     # ------------------------------------------------------
@@ -634,6 +855,12 @@ def classify_ora_ingredients():
                 results = future.result()
 
                 successful_records.update(results)
+
+                # Save after every successful batch.
+                save_checkpoint(
+                    ingredients_df,
+                    successful_records,
+                )
 
                 print(
                     f"Batch completed: "
@@ -785,10 +1012,11 @@ def classify_ora_ingredients():
         ].value_counts().to_string()
     )
 
-    print(f"\nOutput: {OUTPUT_PATH}")
+    print(f"\nCheckpoint: {CHECKPOINT_PATH}")
+    print(f"Output: {OUTPUT_PATH}")
 
     log_pipeline(
-        "M14",
+        "Classification as omittable/substitutable",
         "Decision",
         f"Classified {completed_count} ORA ingredient records "
         f"using {MODEL_NAME}. Skipped {total_skipped} records "
@@ -799,7 +1027,7 @@ def classify_ora_ingredients():
     if failed_count:
 
         log_pipeline(
-            "M14",
+            "Classification as omittable/substitutable ",
             "Review",
             f"{failed_count} ingredient records failed M14 "
             "classification and require review."

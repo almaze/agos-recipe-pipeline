@@ -1,6 +1,5 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 import json
 import os
 import random
@@ -25,16 +24,16 @@ load_dotenv(PROJECT_ROOT / ".env")
 
 ORA_DIR = PROCESSED_DATA_DIR / "ora"
 
-ORA_RECIPES_PATH = ORA_DIR / "ora_recipes_9.csv"
-ORA_INGREDIENTS_PATH = ORA_DIR / "ora_ingredients_14.csv"
+ORA_RECIPES_PATH = ORA_DIR / "ora_recipes_7.csv"
+ORA_INGREDIENTS_PATH = ORA_DIR / "ora_ingredients_11.csv"
 
 CATALOGUE_PATH = AGOS_RAW_DIR / "ingredients.csv"
 
-OUTPUT_PATH = ORA_DIR / "ora_ingredients_15.csv"
+OUTPUT_PATH = ORA_DIR / "ora_ingredients_12.csv"
 
-CHECKPOINT_PATH = ORA_DIR / "ora_mapping_checkpoint_15.csv"
+CHECKPOINT_PATH = ORA_DIR / "ora_ingredients_12_checkpoint.csv"
 
-CANDIDATE_CACHE_PATH = ORA_DIR / "ora_candidate_cache_15.csv"
+CANDIDATE_CACHE_PATH = ORA_DIR / "ora_candidate_cache_12.csv"
 
 
 # ==========================================================
@@ -49,6 +48,8 @@ BATCH_SIZE = 200
 MAX_WORKERS = 3
 MAX_RETRIES = 5
 REQUEST_TIMEOUT = 120
+
+WATER_INGREDIENT_ID = 1216
 
 VALID_MATCH_TYPES = {
     "Exact Match",
@@ -237,8 +238,26 @@ def load_catalogue():
         catalogue["normalized_name"] != ""
     ].copy()
 
-    # Retain the lowest ID for duplicate normalized names.
-    catalogue = catalogue.sort_values("id")
+    # Preserve the explicitly selected active water ID.
+    # For all other duplicate normalized names, retain
+    # the lowest catalogue ID as before.
+    catalogue["_priority"] = 1
+
+    catalogue.loc[
+        (
+            catalogue["normalized_name"]
+            == "mineral water"
+        )
+        & (
+            catalogue["id"]
+            == WATER_INGREDIENT_ID
+        ),
+        "_priority",
+    ] = 0
+
+    catalogue = catalogue.sort_values(
+        ["normalized_name", "_priority", "id"]
+    )
 
     catalogue = catalogue.drop_duplicates(
         subset=["normalized_name"],
@@ -252,6 +271,25 @@ def load_catalogue():
     if catalogue.empty:
         raise ValueError(
             "No valid ingredient records found in A-GOS catalogue."
+        )
+
+    # Verify the explicitly selected water ID survived processing.
+    water_record = catalogue[
+        catalogue["id"] == WATER_INGREDIENT_ID
+    ]
+
+    if water_record.empty:
+        raise ValueError(
+            f"A-GOS water ingredient ID {WATER_INGREDIENT_ID} "
+            "was not found in the processed catalogue."
+        )
+
+    if "water" not in str(
+        water_record.iloc[0]["name"]
+    ).casefold():
+        raise ValueError(
+            f"A-GOS ingredient ID {WATER_INGREDIENT_ID} "
+            "does not contain 'water' in its catalogue name."
         )
 
     return catalogue
@@ -361,21 +399,22 @@ def load_inputs():
 
 def get_water_mapping(ingredient, catalogue):
     """
-    Project-specific rule:
-    recipe ingredient 'water' maps to A-GOS Mineral Water ID 1204.
+    Map the exact parsed ingredient 'water' to
+    A-GOS Mineral Water ID 1216.
     """
 
     if normalize_ingredient_name(ingredient) != "water":
         return None
 
     water = catalogue[
-        catalogue["id"] == 1204
+        catalogue["id"] == WATER_INGREDIENT_ID
     ]
 
     if water.empty:
         raise ValueError(
             "Water edge-case mapping failed: "
-            "A-GOS ingredient ID 1204 was not found."
+            f"A-GOS ingredient ID {WATER_INGREDIENT_ID} "
+            "was not found."
         )
 
     water_name = str(water.iloc[0]["name"])
@@ -383,11 +422,12 @@ def get_water_mapping(ingredient, catalogue):
     if "water" not in water_name.casefold():
         raise ValueError(
             "Water edge-case validation failed. "
-            f"Catalogue ID 1204 contains '{water_name}'."
+            f"Catalogue ID {WATER_INGREDIENT_ID} "
+            f"contains '{water_name}'."
         )
 
     return {
-        "agos_ingredient_id": 1204,
+        "agos_ingredient_id": WATER_INGREDIENT_ID,
         "agos_ingredient_name": water_name,
         "match_type": "Equivalent Name",
         "matching_status": "COMPLETED",
@@ -1455,12 +1495,18 @@ def match_ora_ingredients():
 
     print("Original ingredient records:", len(ingredients))
     print("Eligible ingredient records:", len(eligible))
-    print("Successfully matched:", int(
-        (final_df["matching_status"] == "COMPLETED").sum()
-    ))
-    print("Skipped FAILED parsing records:", int(
-        (final_df["matching_status"] == "SKIPPED_FAILED").sum()
-    ))
+    print(
+        "Successfully matched:",
+        int(
+            (final_df["matching_status"] == "COMPLETED").sum()
+        ),
+    )
+    print(
+        "Skipped FAILED parsing records:",
+        int(
+            (final_df["matching_status"] == "SKIPPED_FAILED").sum()
+        ),
+    )
     print("Final output records:", len(final_df))
 
     print("\nMatching status:")
@@ -1507,7 +1553,7 @@ def match_ora_ingredients():
     print("Output:", OUTPUT_PATH)
 
     log_pipeline(
-        "M15 Ingredient Catalogue Matching",
+        "Ingredient Catalogue Matching",
         "Decision",
         (
             f"Completed matching {len(eligible)} eligible ORA ingredient "
@@ -1523,12 +1569,13 @@ def match_ora_ingredients():
     )
 
     log_pipeline(
-        "M15 Ingredient Catalogue Matching",
+        "Ingredient Catalogue Matching",
         "Review",
         (
             "Recipe ingredient 'water' is mapped deterministically "
-            "to A-GOS Mineral Water ID 1204 as an Equivalent Name. "
-            "This is the existing HF project-specific edge-case rule. "
+            f"to A-GOS Mineral Water ID {WATER_INGREDIENT_ID} "
+            "as an Equivalent Name. This rule applies only to the "
+            "exact normalized parsed ingredient 'water'. "
             "Records with llm_status = FAILED are retained in the "
             "output but excluded from catalogue matching."
         ),

@@ -14,6 +14,11 @@ def filter_ora_recipes():
 
     df = pd.read_csv(input_file)
 
+    # Assign IDs based on original input row position
+    df["source_recipe_id"] = [
+        f"ORA_{i:04d}" for i in range(1, len(df) + 1)
+    ]
+
     log_pipeline(
         "ORA M01",
         "Decision",
@@ -24,9 +29,9 @@ def filter_ora_recipes():
         "india",
         "philippines",
         "turkey",
-        "russian",
-        "ukraine",
         "indonesia",
+        "russia",
+        "ukraine",
     ]
 
     filtered_df = df[

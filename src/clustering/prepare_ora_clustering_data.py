@@ -11,7 +11,7 @@ INPUT_FILE = (
     / "data"
     / "processed"
     / "ora"
-    / "ora_recipes_adapted_18.csv"
+    / "ora_recipes_adapted_16.csv"
 )
 
 OUTPUT_FILE = (
@@ -45,7 +45,7 @@ def main():
     df = pd.read_csv(INPUT_FILE)
 
     required_columns = [
-        "recipe_id",
+        "id",
         "title",
         "adapted_ingredients",
         "steps",
@@ -69,7 +69,7 @@ def main():
 
     output = pd.DataFrame({
         "source_dataset": "open recipe archive",
-        "source_recipe_id": df["recipe_id"],
+        "source_recipe_id": df["id"],
         "recipe_name": df["title"],
         "description": "",
         "ingredients": df["adapted_ingredients"],
